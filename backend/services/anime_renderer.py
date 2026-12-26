@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import math
 import subprocess
+import textwrap
 from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from models import AnimeStyle, CameraMove, Episode, Shot, VfxOverlay
 from services.voice_engine import (
@@ -62,7 +64,6 @@ def apply_2d_anime_style(img: np.ndarray, style: AnimeStyle) -> np.ndarray:
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 0.78, 0, 255)
         hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 0.90, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-        # Cool blue-slate shadow tint
         out[:, :, 0] = np.clip(out[:, :, 0].astype(np.int16) + 12, 0, 255).astype(np.uint8)
         out = cv2.convertScaleAbs(out, alpha=1.18, beta=-10)
         return out
@@ -70,7 +71,6 @@ def apply_2d_anime_style(img: np.ndarray, style: AnimeStyle) -> np.ndarray:
     if style == "ghibli_warm":
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.12, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-        # Warm golden highlights
         out[:, :, 2] = np.clip(out[:, :, 2].astype(np.int16) + 14, 0, 255).astype(np.uint8)
         out[:, :, 1] = np.clip(out[:, :, 1].astype(np.int16) + 6, 0, 255).astype(np.uint8)
         return out
@@ -143,15 +143,12 @@ def prepare_styled_frame(
 
     styled = apply_2d_anime_style(img, style)
 
-    # Oversampled working canvas for crisp zoom/pan headroom
     cw, ch = int(target_w * 1.25), int(target_h * 1.25)
 
-    # Ambient blurred backdrop matching the panel palette
     bg = cv2.resize(styled, (cw, ch), interpolation=cv2.INTER_AREA)
     bg = cv2.GaussianBlur(bg, (65, 65), 0)
     bg = cv2.convertScaleAbs(bg, alpha=0.45, beta=0)
 
-    # Fit panel cleanly inside canvas
     ih, iw = styled.shape[:2]
     scale = min(cw / iw, ch / ih)
     nw, nh = max(2, int(iw * scale)), max(2, int(ih * scale))
@@ -170,15 +167,15 @@ def prepare_styled_frame(
 def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int) -> str:
     f = max(frames, 1)
     if move == "push_in":
-        z = f"min(1.0+0.18*on/{f},1.22)"
+        z = f"min(1.0+0.18*on/{f}\\,1.22)"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "pull_out":
-        z = f"max(1.20-0.18*on/{f},1.0)"
+        z = f"max(1.20-0.18*on/{f}\\,1.0)"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "dramatic_zoom":
-        z = f"min(1.0+0.32*pow(on/{f},0.65),1.35)"
+        z = f"min(1.0+0.32*pow(on/{f}\\,0.65)\\,1.35)"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "pan_left":
@@ -205,6 +202,62 @@ def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int
     return f"zoompan=z='{z}':x='{x}':y='{y}':d={f}:s={w}x{h}:fps={fps}"
 
 
+def render_subtitle_overlay_png(
+    speaker: str,
+    dialogue: str,
+    width: int,
+    height: int,
+    out_path: Path,
+) -> Path:
+    """Render a transparent RGBA PNG subtitle card (works on all FFmpeg builds without libass)."""
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    font_size = max(34, int(height * 0.042))
+    try:
+        font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Bold.ttf", font_size)
+    except OSError:
+        font = ImageFont.load_default()
+
+    prefix = f"{speaker.strip()}: " if speaker.strip() else ""
+    full_text = f"{prefix}{dialogue.strip()}"
+    max_chars = 36 if height > width else 58
+    lines = textwrap.wrap(full_text, width=max_chars)[:3]
+
+    line_h = int(font_size * 1.28)
+    block_h = len(lines) * line_h
+    pad_x, pad_y = int(font_size * 0.65), int(font_size * 0.35)
+    bottom_margin = int(height * 0.065)
+    top_y = height - bottom_margin - block_h
+
+    widths = []
+    for line in lines:
+        bbox = draw.textbbox((0, 0), line, font=font)
+        widths.append(bbox[2] - bbox[0])
+    max_w = max(widths) if widths else 200
+    box_x0 = max(24, (width - max_w) // 2 - pad_x)
+    box_x1 = min(width - 24, (width + max_w) // 2 + pad_x)
+    draw.rounded_rectangle(
+        [(box_x0, top_y - pad_y), (box_x1, top_y + block_h + pad_y)],
+        radius=12,
+        fill=(10, 12, 18, 175),
+    )
+
+    for i, line in enumerate(lines):
+        lw = widths[i]
+        tx = (width - lw) // 2
+        ty = top_y + i * line_h
+        for dx in (-2, 0, 2):
+            for dy in (-2, 0, 2):
+                if dx != 0 or dy != 0:
+                    draw.text((tx + dx, ty + dy), line, fill=(0, 0, 0, 255), font=font)
+        draw.text((tx, ty), line, fill=(255, 255, 255, 255), font=font)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(str(out_path), format="PNG")
+    return out_path
+
+
 def render_episode(
     episode: Episode,
     panels_dir: Path,
@@ -217,9 +270,8 @@ def render_episode(
     Full 2D Anime Episode Renderer:
     1. Synthesizes multi-character voice audio per shot & computes exact timeline.
     2. Applies 2D anime cel-shading + VFX to each panel.
-    3. Renders animated FFmpeg shot clips with camera motion & transitions.
-    4. Concatenates shots, mixes BGM with auto-ducking, burns/attaches subtitles,
-       and masters to YouTube-spec MP4 (-14 LUFS AAC, H.264 yuv420p).
+    3. Renders animated FFmpeg shot clips with camera motion, transitions & subtitle overlays.
+    4. Concatenates shots, mixes BGM, and masters to YouTube-spec MP4 (-14 LUFS AAC, H.264).
     """
     if not episode.shots:
         raise ValueError("Cannot render an episode with zero panels.")
@@ -269,7 +321,7 @@ def render_episode(
             shot.vfx,
         )
 
-        # 3. Animate shot clip via FFmpeg
+        # 3. Animate shot clip via FFmpeg (+ libass-free Pillow subtitle overlay)
         frames = max(int(round(effective_duration * fps)), fps)
         zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
 
@@ -282,81 +334,69 @@ def render_episode(
         elif shot.transition == "crossfade":
             vfilters.append("fade=t=in:st=0:d=0.28")
 
-        vfilters.append("format=yuv420p")
-        vf_str = ",".join(vfilters)
+        sub_png: Optional[Path] = None
+        if episode.burn_subtitles and shot.dialogue.strip():
+            sub_png = render_subtitle_overlay_png(
+                shot.speaker_name,
+                shot.dialogue,
+                target_w,
+                target_h,
+                work_dir / f"sub_{idx:04d}.png",
+            )
 
+        vf_core = ",".join(vfilters)
         clip_path = work_dir / f"clip_{idx:04d}.mp4"
-        if voice_path and voice_path.exists():
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                str(styled_frame),
-                "-i",
-                str(voice_path),
-                "-vf",
-                vf_str,
-                "-af",
-                f"apad=whole_dur={effective_duration:.3f}",
-                "-t",
-                f"{effective_duration:.3f}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "19",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                str(clip_path),
-            ]
-        else:
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                str(styled_frame),
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=channel_layout=stereo:sample_rate=48000",
-                "-vf",
-                vf_str,
-                "-t",
-                f"{effective_duration:.3f}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "19",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                str(clip_path),
-            ]
 
-        subprocess.run(cmd, check=True, capture_output=True)
+        cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
+        if voice_path and voice_path.exists():
+            cmd.extend(["-i", str(voice_path)])
+            af_part = f"[1:a]apad=whole_dur={effective_duration:.3f}[aout]"
+        else:
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+            af_part = "[1:a]anull[aout]"
+
+        if sub_png and sub_png.exists():
+            cmd.extend(["-i", str(sub_png)])
+            fc = f"[0:v]{vf_core}[base];[base][2:v]overlay=0:0,format=yuv420p[vout];{af_part}"
+        else:
+            fc = f"[0:v]{vf_core},format=yuv420p[vout];{af_part}"
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                fc,
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-t",
+                f"{effective_duration:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "19",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(clip_path),
+            ]
+        )
+
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg shot render failed: {res.stderr[-500:]}")
         shot_clips.append(clip_path)
 
     # 4. Subtitles (.SRT + .ASS)
     if progress_cb:
-        progress_cb(80, "Generating synced anime subtitles & YouTube captions...")
+        progress_cb(80, "Generating synced YouTube captions...")
 
     ep_slug = f"episode_{episode.number:02d}_{episode.id[:6]}"
     srt_path = output_dir / f"{ep_slug}_subtitles.srt"
@@ -391,53 +431,33 @@ def render_episode(
         capture_output=True,
     )
 
-    # 6. Final YouTube master pass (BGM mix + optional burned ASS subtitles + -14 LUFS loudness)
+    # 6. Final YouTube master pass (BGM mix + -14 LUFS loudness + faststart)
     final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
     bgm_path = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
     has_bgm = bool(bgm_path and bgm_path.exists())
-    has_subs = episode.burn_subtitles and any(s.dialogue.strip() for s in episode.shots)
 
     cmd = ["ffmpeg", "-y", "-i", str(raw_concat)]
     if has_bgm:
         cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
-
-    filter_parts: list[str] = []
-    if has_subs:
-        escaped_ass = str(ass_path.resolve()).replace("\\", "\\\\").replace(":", "\\:")
-        filter_parts.append(f"[0:v]ass='{escaped_ass}'[vout]")
-        v_map = "[vout]"
-    else:
-        v_map = "0:v"
-
-    if has_bgm:
         vol = max(0.02, min(episode.bgm_volume, 0.8))
-        filter_parts.append(
+        af_fc = (
             f"[1:a]volume={vol:.2f}[bgm];"
             f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
             f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
         )
-        a_map = "[aout]"
     else:
-        filter_parts.append("[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
-        a_map = "[aout]"
-
-    if filter_parts:
-        cmd.extend(["-filter_complex", ";".join(filter_parts)])
+        af_fc = "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
 
     cmd.extend(
         [
+            "-filter_complex",
+            af_fc,
             "-map",
-            v_map,
+            "0:v",
             "-map",
-            a_map,
+            "[aout]",
             "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
+            "copy",
             "-movflags",
             "+faststart",
             "-c:a",
@@ -449,9 +469,10 @@ def render_episode(
             str(final_mp4),
         ]
     )
-    subprocess.run(cmd, check=True, capture_output=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg master pass failed: {res.stderr[-500:]}")
 
-    # Save chapter timeline metadata alongside render
     chapters_text = build_youtube_chapters(timeline_entries)
     chapters_path = output_dir / f"{ep_slug}_chapters.txt"
     chapters_path.write_text(chapters_text, encoding="utf-8")

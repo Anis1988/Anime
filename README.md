@@ -83,8 +83,8 @@ Manhwa Strips / Panels
    chmod +x start.sh
    ./start.sh
    ```
-   - Frontend Studio opens at **http://localhost:5173**
-   - Backend API & Swagger docs run at **http://localhost:8000/docs**
+   - Frontend Studio opens at **http://localhost:5175**
+   - Backend API & Swagger docs run at **http://localhost:8005/docs**
 
 ### Manual Start (Optional)
 
@@ -94,7 +94,7 @@ cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn main:app --reload --port 8000
+uvicorn main:app --host localhost --port 8005 --reload
 
 # Terminal 2 — Frontend
 cd frontend

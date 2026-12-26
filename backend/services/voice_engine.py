@@ -100,20 +100,26 @@ async def synthesize_speech(
             pitch=cfg["pitch"],
         )
         await communicate.save(str(output_path))
-        if output_path.exists() and output_path.stat().st_size > 128:
+        if output_path.exists() and output_path.stat().st_size > 1024:
             return output_path
+        output_path.unlink(missing_ok=True)
     except Exception:
-        pass
+        output_path.unlink(missing_ok=True)
 
     # Fallback: macOS local `say` -> mp3 via ffmpeg
     if shutil.which("say") and shutil.which("ffmpeg"):
         aiff_path = output_path.with_suffix(".aiff")
         try:
-            subprocess.run(
+            say_res = subprocess.run(
                 ["say", "-v", cfg["mac_voice"], "-o", str(aiff_path), clean_text],
-                check=True,
                 capture_output=True,
             )
+            if say_res.returncode != 0 or not aiff_path.exists():
+                subprocess.run(
+                    ["say", "-o", str(aiff_path), clean_text],
+                    check=True,
+                    capture_output=True,
+                )
             subprocess.run(
                 [
                     "ffmpeg",
@@ -130,10 +136,12 @@ async def synthesize_speech(
                 capture_output=True,
             )
             aiff_path.unlink(missing_ok=True)
-            if output_path.exists():
+            if output_path.exists() and output_path.stat().st_size > 1024:
                 return output_path
+            output_path.unlink(missing_ok=True)
         except Exception:
             aiff_path.unlink(missing_ok=True)
+            output_path.unlink(missing_ok=True)
 
     return None
 

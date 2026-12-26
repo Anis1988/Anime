@@ -59,7 +59,7 @@ export const App: React.FC = () => {
         setErrorBanner(
           err instanceof Error
             ? `Backend connection error: ${err.message}`
-            : "Could not reach backend API on port 8000."
+            : "Could not reach backend API on port 8005."
         );
       });
   }, []);
@@ -300,7 +300,7 @@ export const App: React.FC = () => {
             onChange={(e) =>
               updateActiveEpisode({ aspect_ratio: e.target.value as AspectRatio })
             }
-            className="rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+            className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
           >
             <option value="16:9">16:9 YouTube</option>
             <option value="9:16">9:16 Shorts</option>
@@ -311,7 +311,7 @@ export const App: React.FC = () => {
             onChange={(e) =>
               updateActiveEpisode({ resolution: e.target.value as ResolutionPreset })
             }
-            className="rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+            className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
           >
             <option value="1080p">1080p HD</option>
             <option value="4k">4K UHD</option>
