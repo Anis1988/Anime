@@ -1,0 +1,481 @@
+from __future__ import annotations
+
+import math
+import subprocess
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+from models import AnimeStyle, CameraMove, Episode, Shot, VfxOverlay
+from services.voice_engine import (
+    build_subtitles,
+    probe_audio_duration,
+    synthesize_sync,
+)
+
+
+def get_target_dimensions(episode: Episode) -> tuple[int, int]:
+    if episode.aspect_ratio == "9:16":
+        return (2160, 3840) if episode.resolution == "4k" else (1080, 1920)
+    return (3840, 2160) if episode.resolution == "4k" else (1920, 1080)
+
+
+def apply_2d_anime_style(img: np.ndarray, style: AnimeStyle) -> np.ndarray:
+    """
+    Apply 2D anime cel-shading, crisp ink line-art reinforcement,
+    and anime palette color grading to a manhwa panel.
+    """
+    if style == "original":
+        return img
+
+    # Edge-preserving bilateral cel-shading pass
+    smooth = cv2.bilateralFilter(img, d=7, sigmaColor=55, sigmaSpace=55)
+    smooth = cv2.bilateralFilter(smooth, d=5, sigmaColor=35, sigmaSpace=35)
+
+    # Crisp anime ink outline mask
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray_blur = cv2.medianBlur(gray, 5)
+    edges = cv2.adaptiveThreshold(
+        gray_blur,
+        255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY,
+        9,
+        6,
+    )
+    edges_bgr = cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+    cel = cv2.bitwise_and(smooth, edges_bgr)
+    blended = cv2.addWeighted(smooth, 0.72, cel, 0.28, 0)
+
+    hsv = cv2.cvtColor(blended, cv2.COLOR_BGR2HSV).astype(np.float32)
+
+    if style == "shonen_vibrant":
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.28, 0, 255)
+        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.06, 0, 255)
+        out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        out = cv2.convertScaleAbs(out, alpha=1.08, beta=4)
+        return out
+
+    if style == "dark_seinen":
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 0.78, 0, 255)
+        hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 0.90, 0, 255)
+        out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        # Cool blue-slate shadow tint
+        out[:, :, 0] = np.clip(out[:, :, 0].astype(np.int16) + 12, 0, 255).astype(np.uint8)
+        out = cv2.convertScaleAbs(out, alpha=1.18, beta=-10)
+        return out
+
+    if style == "ghibli_warm":
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.12, 0, 255)
+        out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        # Warm golden highlights
+        out[:, :, 2] = np.clip(out[:, :, 2].astype(np.int16) + 14, 0, 255).astype(np.uint8)
+        out[:, :, 1] = np.clip(out[:, :, 1].astype(np.int16) + 6, 0, 255).astype(np.uint8)
+        return out
+
+    if style == "cyberpunk_neon":
+        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.38, 0, 255)
+        out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        out[:, :, 0] = np.clip(out[:, :, 0].astype(np.int16) + 18, 0, 255).astype(np.uint8)
+        out[:, :, 2] = np.clip(out[:, :, 2].astype(np.int16) + 10, 0, 255).astype(np.uint8)
+        out = cv2.convertScaleAbs(out, alpha=1.14, beta=-6)
+        return out
+
+    return blended
+
+
+def apply_vfx_overlay(canvas: np.ndarray, vfx: VfxOverlay) -> np.ndarray:
+    """Apply stylized 2D anime visual overlays onto a framed canvas."""
+    h, w = canvas.shape[:2]
+
+    if vfx == "speed_lines":
+        overlay = canvas.copy()
+        cx, cy = w // 2, h // 2
+        outer_r = int(math.hypot(w, h) * 0.6)
+        inner_r = int(min(w, h) * 0.34)
+        for deg in range(0, 360, 4):
+            rad = math.radians(deg)
+            jitter = (deg * 17) % 55
+            x1 = int(cx + math.cos(rad) * (inner_r + jitter))
+            y1 = int(cy + math.sin(rad) * (inner_r + jitter))
+            x2 = int(cx + math.cos(rad) * outer_r)
+            y2 = int(cy + math.sin(rad) * outer_r)
+            thickness = 2 if deg % 8 == 0 else 1
+            cv2.line(overlay, (x1, y1), (x2, y2), (245, 245, 255), thickness, cv2.LINE_AA)
+        return cv2.addWeighted(canvas, 0.72, overlay, 0.28, 0)
+
+    if vfx == "vignette":
+        y_idx, x_idx = np.ogrid[:h, :w]
+        norm_x = (x_idx - w / 2.0) / (w / 2.0)
+        norm_y = (y_idx - h / 2.0) / (h / 2.0)
+        dist = np.sqrt(norm_x**2 + norm_y**2)
+        mask = np.clip(1.15 - 0.55 * (dist**2), 0.35, 1.0).astype(np.float32)
+        return np.clip(canvas.astype(np.float32) * mask[:, :, None], 0, 255).astype(np.uint8)
+
+    if vfx == "letterbox":
+        out = canvas.copy()
+        bar_h = int(h * 0.11)
+        out[:bar_h, :] = (10, 10, 14)
+        out[h - bar_h :, :] = (10, 10, 14)
+        return out
+
+    return canvas
+
+
+def prepare_styled_frame(
+    panel_path: Path,
+    out_path: Path,
+    target_w: int,
+    target_h: int,
+    style: AnimeStyle,
+    vfx: VfxOverlay,
+) -> Path:
+    """
+    Create an oversampled canvas (1.25x target resolution) with a blurred
+    ambient anime backdrop + sharp centered/fitted 2D-styled panel so FFmpeg
+    zoompan camera moves never show black borders.
+    """
+    img = cv2.imread(str(panel_path))
+    if img is None:
+        raise ValueError(f"Missing panel image: {panel_path}")
+
+    styled = apply_2d_anime_style(img, style)
+
+    # Oversampled working canvas for crisp zoom/pan headroom
+    cw, ch = int(target_w * 1.25), int(target_h * 1.25)
+
+    # Ambient blurred backdrop matching the panel palette
+    bg = cv2.resize(styled, (cw, ch), interpolation=cv2.INTER_AREA)
+    bg = cv2.GaussianBlur(bg, (65, 65), 0)
+    bg = cv2.convertScaleAbs(bg, alpha=0.45, beta=0)
+
+    # Fit panel cleanly inside canvas
+    ih, iw = styled.shape[:2]
+    scale = min(cw / iw, ch / ih)
+    nw, nh = max(2, int(iw * scale)), max(2, int(ih * scale))
+    fg = cv2.resize(styled, (nw, nh), interpolation=cv2.INTER_LANCZOS4)
+
+    x_off = (cw - nw) // 2
+    y_off = (ch - nh) // 2
+    bg[y_off : y_off + nh, x_off : x_off + nw] = fg
+
+    final_frame = apply_vfx_overlay(bg, vfx)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), final_frame)
+    return out_path
+
+
+def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int) -> str:
+    f = max(frames, 1)
+    if move == "push_in":
+        z = f"min(1.0+0.18*on/{f},1.22)"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    elif move == "pull_out":
+        z = f"max(1.20-0.18*on/{f},1.0)"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    elif move == "dramatic_zoom":
+        z = f"min(1.0+0.32*pow(on/{f},0.65),1.35)"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+    elif move == "pan_left":
+        z = "1.16"
+        x = f"(iw-iw/zoom)*(1-on/{f})"
+        y = "ih/2-(ih/zoom/2)"
+    elif move == "pan_right":
+        z = "1.16"
+        x = f"(iw-iw/zoom)*(on/{f})"
+        y = "ih/2-(ih/zoom/2)"
+    elif move == "vertical_reveal":
+        z = "1.18"
+        x = "iw/2-(iw/zoom/2)"
+        y = f"(ih-ih/zoom)*(on/{f})"
+    elif move == "action_shake":
+        z = "1.12"
+        x = "iw/2-(iw/zoom/2)+10*sin(on*1.9)"
+        y = "ih/2-(ih/zoom/2)+8*cos(on*2.3)"
+    else:  # static
+        z = "1.02"
+        x = "iw/2-(iw/zoom/2)"
+        y = "ih/2-(ih/zoom/2)"
+
+    return f"zoompan=z='{z}':x='{x}':y='{y}':d={f}:s={w}x{h}:fps={fps}"
+
+
+def render_episode(
+    episode: Episode,
+    panels_dir: Path,
+    bgm_dir: Path,
+    work_dir: Path,
+    output_dir: Path,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> dict[str, Path]:
+    """
+    Full 2D Anime Episode Renderer:
+    1. Synthesizes multi-character voice audio per shot & computes exact timeline.
+    2. Applies 2D anime cel-shading + VFX to each panel.
+    3. Renders animated FFmpeg shot clips with camera motion & transitions.
+    4. Concatenates shots, mixes BGM with auto-ducking, burns/attaches subtitles,
+       and masters to YouTube-spec MP4 (-14 LUFS AAC, H.264 yuv420p).
+    """
+    if not episode.shots:
+        raise ValueError("Cannot render an episode with zero panels.")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    target_w, target_h = get_target_dimensions(episode)
+    fps = episode.fps
+    total_shots = len(episode.shots)
+
+    if progress_cb:
+        progress_cb(5, "Synthesizing character dialogue voices...")
+
+    shot_clips: list[Path] = []
+    timeline_entries: list[tuple[Shot, float, float]] = []
+    cursor_sec = 0.0
+
+    for idx, shot in enumerate(episode.shots):
+        pct = 10 + int((idx / max(total_shots, 1)) * 65)
+        if progress_cb:
+            progress_cb(pct, f"Rendering shot {idx + 1}/{total_shots} ({shot.camera_move})...")
+
+        # 1. Voice track
+        voice_path: Optional[Path] = None
+        if shot.dialogue.strip():
+            voice_out = work_dir / f"voice_{idx:04d}.mp3"
+            voice_path = synthesize_sync(shot.dialogue, shot.voice_preset, voice_out)
+
+        effective_duration = shot.duration_sec
+        if voice_path and voice_path.exists():
+            audio_dur = probe_audio_duration(voice_path)
+            effective_duration = max(shot.duration_sec, audio_dur + shot.pause_after_sec + 0.35)
+
+        timeline_entries.append((shot, cursor_sec, cursor_sec + effective_duration))
+        cursor_sec += effective_duration
+
+        # 2. Styled 2D anime frame
+        panel_src = panels_dir / shot.image_filename
+        styled_frame = work_dir / f"styled_{idx:04d}.png"
+        prepare_styled_frame(
+            panel_src,
+            styled_frame,
+            target_w,
+            target_h,
+            episode.anime_style,
+            shot.vfx,
+        )
+
+        # 3. Animate shot clip via FFmpeg
+        frames = max(int(round(effective_duration * fps)), fps)
+        zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
+
+        vfilters = [zp]
+        if shot.transition == "dip_to_black":
+            fade_out_start = max(0.0, effective_duration - 0.35)
+            vfilters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
+        elif shot.transition == "flash_white" or shot.vfx == "impact_flash":
+            vfilters.append("fade=t=in:st=0:d=0.22:color=white")
+        elif shot.transition == "crossfade":
+            vfilters.append("fade=t=in:st=0:d=0.28")
+
+        vfilters.append("format=yuv420p")
+        vf_str = ",".join(vfilters)
+
+        clip_path = work_dir / f"clip_{idx:04d}.mp4"
+        if voice_path and voice_path.exists():
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(styled_frame),
+                "-i",
+                str(voice_path),
+                "-vf",
+                vf_str,
+                "-af",
+                f"apad=whole_dur={effective_duration:.3f}",
+                "-t",
+                f"{effective_duration:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "19",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(clip_path),
+            ]
+        else:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(styled_frame),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-vf",
+                vf_str,
+                "-t",
+                f"{effective_duration:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "19",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(clip_path),
+            ]
+
+        subprocess.run(cmd, check=True, capture_output=True)
+        shot_clips.append(clip_path)
+
+    # 4. Subtitles (.SRT + .ASS)
+    if progress_cb:
+        progress_cb(80, "Generating synced anime subtitles & YouTube captions...")
+
+    ep_slug = f"episode_{episode.number:02d}_{episode.id[:6]}"
+    srt_path = output_dir / f"{ep_slug}_subtitles.srt"
+    ass_path = work_dir / f"{ep_slug}_subtitles.ass"
+    build_subtitles(timeline_entries, srt_path, ass_path, target_w, target_h)
+
+    # 5. Concat all shots
+    if progress_cb:
+        progress_cb(86, "Assembling episode timeline & mastering YouTube audio...")
+
+    concat_list = work_dir / "concat.txt"
+    concat_list.write_text(
+        "\n".join(f"file '{clip.resolve()}'" for clip in shot_clips),
+        encoding="utf-8",
+    )
+    raw_concat = work_dir / "raw_concat.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            str(raw_concat),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    # 6. Final YouTube master pass (BGM mix + optional burned ASS subtitles + -14 LUFS loudness)
+    final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
+    bgm_path = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
+    has_bgm = bool(bgm_path and bgm_path.exists())
+    has_subs = episode.burn_subtitles and any(s.dialogue.strip() for s in episode.shots)
+
+    cmd = ["ffmpeg", "-y", "-i", str(raw_concat)]
+    if has_bgm:
+        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+
+    filter_parts: list[str] = []
+    if has_subs:
+        escaped_ass = str(ass_path.resolve()).replace("\\", "\\\\").replace(":", "\\:")
+        filter_parts.append(f"[0:v]ass='{escaped_ass}'[vout]")
+        v_map = "[vout]"
+    else:
+        v_map = "0:v"
+
+    if has_bgm:
+        vol = max(0.02, min(episode.bgm_volume, 0.8))
+        filter_parts.append(
+            f"[1:a]volume={vol:.2f}[bgm];"
+            f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+        )
+        a_map = "[aout]"
+    else:
+        filter_parts.append("[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+        a_map = "[aout]"
+
+    if filter_parts:
+        cmd.extend(["-filter_complex", ";".join(filter_parts)])
+
+    cmd.extend(
+        [
+            "-map",
+            v_map,
+            "-map",
+            a_map,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            str(final_mp4),
+        ]
+    )
+    subprocess.run(cmd, check=True, capture_output=True)
+
+    # Save chapter timeline metadata alongside render
+    chapters_text = build_youtube_chapters(timeline_entries)
+    chapters_path = output_dir / f"{ep_slug}_chapters.txt"
+    chapters_path.write_text(chapters_text, encoding="utf-8")
+
+    if progress_cb:
+        progress_cb(96, "Generating YouTube 1280x720 anime thumbnail...")
+
+    return {
+        "video_path": final_mp4,
+        "srt_path": srt_path,
+        "chapters_path": chapters_path,
+    }
+
+
+def build_youtube_chapters(timeline_entries: list[tuple[Shot, float, float]]) -> str:
+    """Format chapter markers into YouTube-compatible 00:00 timestamps."""
+    lines = ["00:00 Opening"]
+    for idx, (shot, start_s, _) in enumerate(timeline_entries):
+        marker = shot.chapter_marker.strip()
+        if marker:
+            mins, secs = divmod(int(start_s), 60)
+            stamp = f"{mins:02d}:{secs:02d}"
+            if idx == 0:
+                lines[0] = f"00:00 {marker}"
+            else:
+                lines.append(f"{stamp} {marker}")
+    return "\n".join(lines)

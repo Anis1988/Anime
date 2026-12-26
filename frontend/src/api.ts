@@ -1,0 +1,108 @@
+import type { Episode, HealthInfo, RenderStatus, SeriesProject, VoicePresetId } from "./types";
+
+async function checkJson<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    const errText = await res.text();
+    let msg = errText;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed.detail) msg = parsed.detail;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  async getHealth(): Promise<HealthInfo> {
+    return checkJson(await fetch("/api/health"));
+  },
+
+  async getProject(): Promise<SeriesProject> {
+    return checkJson(await fetch("/api/project"));
+  },
+
+  async saveProject(project: SeriesProject): Promise<SeriesProject> {
+    return checkJson(
+      await fetch("/api/project", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(project),
+      })
+    );
+  },
+
+  async createEpisode(title: string): Promise<Episode> {
+    const form = new FormData();
+    form.append("title", title);
+    return checkJson(await fetch("/api/episodes", { method: "POST", body: form }));
+  },
+
+  async uploadPanels(episodeId: string, files: FileList, autoSlice: boolean): Promise<Episode> {
+    const form = new FormData();
+    Array.from(files).forEach((f) => form.append("files", f));
+    form.append("auto_slice", String(autoSlice));
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/upload-panels`, {
+        method: "POST",
+        body: form,
+      })
+    );
+  },
+
+  async uploadBgm(episodeId: string, file: File): Promise<Episode> {
+    const form = new FormData();
+    form.append("file", file);
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/upload-bgm`, {
+        method: "POST",
+        body: form,
+      })
+    );
+  },
+
+  async previewVoice(text: string, voicePreset: VoicePresetId): Promise<Blob> {
+    const res = await fetch("/api/voice/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice_preset: voicePreset }),
+    });
+    if (!res.ok) throw new Error("Could not synthesize preview voice.");
+    return res.blob();
+  },
+
+  async startRender(episodeId: string): Promise<RenderStatus> {
+    return checkJson(await fetch(`/api/episodes/${episodeId}/render`, { method: "POST" }));
+  },
+
+  async getRenderStatus(jobId: string): Promise<RenderStatus> {
+    return checkJson(await fetch(`/api/renders/${jobId}`));
+  },
+
+  async deployToYouTube(
+    episodeId: string,
+    payload: {
+      title: string;
+      description: string;
+      tags: string[];
+      privacy_status: "private" | "unlisted" | "public";
+      mode: "bundle" | "direct_upload";
+    }
+  ): Promise<{
+    status: string;
+    bundle_path?: string;
+    files?: string[];
+    video_id?: string;
+    youtube_url?: string;
+  }> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/youtube`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+    );
+  },
+};

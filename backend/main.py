@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import json
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from models import (
+    Episode,
+    RenderStatus,
+    SeriesProject,
+    Shot,
+    VoicePreviewRequest,
+    YouTubeDeployRequest,
+)
+from services.anime_renderer import render_episode
+from services.panel_slicer import slice_manhwa_strip
+from services.voice_engine import VOICE_MAP, synthesize_speech
+from services.youtube_service import (
+    export_youtube_bundle,
+    generate_youtube_thumbnail,
+    upload_to_youtube_direct,
+)
+
+BACKEND_ROOT = Path(__file__).resolve().parent
+STORAGE_DIR = BACKEND_ROOT / "storage"
+PANELS_DIR = STORAGE_DIR / "panels"
+BGM_DIR = STORAGE_DIR / "bgm"
+RENDERS_DIR = STORAGE_DIR / "renders"
+EXPORTS_DIR = STORAGE_DIR / "exports"
+WORK_DIR = STORAGE_DIR / "work"
+PREVIEWS_DIR = STORAGE_DIR / "previews"
+PROJECTS_FILE = STORAGE_DIR / "projects.json"
+
+for d in (PANELS_DIR, BGM_DIR, RENDERS_DIR, EXPORTS_DIR, WORK_DIR, PREVIEWS_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="AniForge Studio API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/media/panels", StaticFiles(directory=str(PANELS_DIR)), name="panels")
+app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="renders")
+app.mount("/media/previews", StaticFiles(directory=str(PREVIEWS_DIR)), name="previews")
+
+RENDER_JOBS: dict[str, RenderStatus] = {}
+
+
+def _load_project() -> SeriesProject:
+    if PROJECTS_FILE.exists():
+        data = json.loads(PROJECTS_FILE.read_text(encoding="utf-8"))
+        return SeriesProject.model_validate(data)
+    default_project = SeriesProject(
+        title="My 2D Anime Series",
+        description="Manhwa-to-2D-Anime adaptation built with AniForge Studio.",
+        episodes=[
+            Episode(id=uuid.uuid4().hex[:10], number=1, title="Episode 1: Awakening"),
+        ],
+    )
+    _save_project(default_project)
+    return default_project
+
+
+def _save_project(project: SeriesProject) -> None:
+    PROJECTS_FILE.write_text(project.model_dump_json(indent=2), encoding="utf-8")
+
+
+def _find_episode(project: SeriesProject, episode_id: str) -> Episode:
+    for ep in project.episodes:
+        if ep.id == episode_id:
+            return ep
+    raise HTTPException(status_code=404, detail="Episode not found")
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "youtube_oauth_configured": (BACKEND_ROOT / "client_secrets.json").exists(),
+        "voices": [
+            {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
+            for k, v in VOICE_MAP.items()
+        ],
+    }
+
+
+@app.get("/api/project", response_model=SeriesProject)
+def get_project() -> SeriesProject:
+    return _load_project()
+
+
+@app.put("/api/project", response_model=SeriesProject)
+def update_project(payload: SeriesProject) -> SeriesProject:
+    _save_project(payload)
+    return payload
+
+
+@app.post("/api/episodes", response_model=Episode)
+def create_episode(title: str = Form(default="")) -> Episode:
+    project = _load_project()
+    if len(project.episodes) >= 12:
+        raise HTTPException(status_code=400, detail="Season limit is 12 episodes.")
+    next_num = len(project.episodes) + 1
+    ep = Episode(
+        id=uuid.uuid4().hex[:10],
+        number=next_num,
+        title=title.strip() or f"Episode {next_num}",
+    )
+    project.episodes.append(ep)
+    _save_project(project)
+    return ep
+
+
+@app.post("/api/episodes/{episode_id}/upload-panels", response_model=Episode)
+async def upload_panels(
+    episode_id: str,
+    files: list[UploadFile] = File(...),
+    auto_slice: bool = Form(default=True),
+) -> Episode:
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+
+    for upload in files:
+        raw_ext = Path(upload.filename or "panel.png").suffix or ".png"
+        tmp_path = WORK_DIR / f"upload_{uuid.uuid4().hex[:10]}{raw_ext}"
+        content = await upload.read()
+        tmp_path.write_bytes(content)
+
+        try:
+            panel_paths = slice_manhwa_strip(tmp_path, PANELS_DIR, auto_slice=auto_slice)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        for p_path in panel_paths:
+            ep.shots.append(
+                Shot(
+                    id=uuid.uuid4().hex[:10],
+                    image_filename=p_path.name,
+                    image_url=f"/media/panels/{p_path.name}",
+                )
+            )
+
+    _save_project(project)
+    return ep
+
+
+@app.post("/api/episodes/{episode_id}/upload-bgm", response_model=Episode)
+async def upload_bgm(episode_id: str, file: UploadFile = File(...)) -> Episode:
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+
+    ext = Path(file.filename or "bgm.mp3").suffix or ".mp3"
+    bgm_name = f"bgm_{episode_id}_{uuid.uuid4().hex[:6]}{ext}"
+    bgm_path = BGM_DIR / bgm_name
+    bgm_path.write_bytes(await file.read())
+    ep.bgm_filename = bgm_name
+
+    _save_project(project)
+    return ep
+
+
+@app.post("/api/voice/preview")
+async def preview_voice(req: VoicePreviewRequest) -> FileResponse:
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="Dialogue text is required.")
+    out_path = PREVIEWS_DIR / f"preview_{uuid.uuid4().hex[:10]}.mp3"
+    result = await synthesize_speech(req.text, req.voice_preset, out_path)
+    if not result or not result.exists():
+        raise HTTPException(status_code=500, detail="Voice synthesis failed.")
+    return FileResponse(path=str(result), media_type="audio/mpeg", filename=result.name)
+
+
+@app.post("/api/episodes/{episode_id}/render", response_model=RenderStatus)
+def start_render(episode_id: str) -> RenderStatus:
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    if not ep.shots:
+        raise HTTPException(status_code=400, detail="Add at least one manhwa panel first.")
+
+    job_id = uuid.uuid4().hex[:12]
+    status = RenderStatus(
+        job_id=job_id,
+        episode_id=episode_id,
+        status="queued",
+        progress=0,
+        stage="Queued for 2D anime rendering...",
+    )
+    RENDER_JOBS[job_id] = status
+
+    def _run_job() -> None:
+        job = RENDER_JOBS[job_id]
+        job.status = "rendering"
+
+        def on_progress(pct: int, stage: str) -> None:
+            job.progress = pct
+            job.stage = stage
+
+        try:
+            job_work = WORK_DIR / f"job_{job_id}"
+            outputs = render_episode(
+                episode=ep,
+                panels_dir=PANELS_DIR,
+                bgm_dir=BGM_DIR,
+                work_dir=job_work,
+                output_dir=RENDERS_DIR,
+                progress_cb=on_progress,
+            )
+
+            thumb_path = RENDERS_DIR / f"episode_{ep.number:02d}_{ep.id[:6]}_thumb.jpg"
+            generate_youtube_thumbnail(ep, PANELS_DIR, thumb_path)
+
+            video_url = f"/media/renders/{outputs['video_path'].name}"
+            srt_url = f"/media/renders/{outputs['srt_path'].name}"
+            thumb_url = f"/media/renders/{thumb_path.name}"
+
+            # Persist render links onto the episode
+            fresh_project = _load_project()
+            fresh_ep = _find_episode(fresh_project, episode_id)
+            fresh_ep.last_render_video_url = video_url
+            fresh_ep.last_render_srt_url = srt_url
+            fresh_ep.last_render_thumb_url = thumb_url
+            fresh_ep.last_render_path = str(outputs["video_path"].resolve())
+            fresh_ep.last_srt_path = str(outputs["srt_path"].resolve())
+            fresh_ep.last_thumb_path = str(thumb_path.resolve())
+            _save_project(fresh_project)
+
+            job.status = "completed"
+            job.progress = 100
+            job.stage = "Episode mastered & ready for YouTube!"
+            job.video_url = video_url
+            job.srt_url = srt_url
+            job.thumbnail_url = thumb_url
+        except Exception as exc:
+            job.status = "failed"
+            job.error = str(exc)
+            job.stage = "Render failed"
+
+    threading.Thread(target=_run_job, daemon=True).start()
+    return status
+
+
+@app.get("/api/renders/{job_id}", response_model=RenderStatus)
+def get_render_status(job_id: str) -> RenderStatus:
+    job = RENDER_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Render job not found")
+    return job
+
+
+@app.post("/api/episodes/{episode_id}/youtube")
+def deploy_to_youtube(episode_id: str, req: YouTubeDeployRequest) -> dict[str, Any]:
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    try:
+        if req.mode == "direct_upload":
+            return upload_to_youtube_direct(ep, req, BACKEND_ROOT)
+        return export_youtube_bundle(ep, req, EXPORTS_DIR)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"YouTube deploy error: {exc}") from exc

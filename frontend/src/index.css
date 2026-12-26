@@ -1,0 +1,128 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-studio-border;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #0e1116;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #273041;
+    border-radius: 3px;
+  }
+}
+
+@keyframes animePushIn {
+  from {
+    transform: scale(1);
+  }
+  to {
+    transform: scale(1.16);
+  }
+}
+
+@keyframes animePullOut {
+  from {
+    transform: scale(1.18);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+@keyframes animePanLeft {
+  from {
+    transform: scale(1.16) translateX(4%);
+  }
+  to {
+    transform: scale(1.16) translateX(-4%);
+  }
+}
+
+@keyframes animePanRight {
+  from {
+    transform: scale(1.16) translateX(-4%);
+  }
+  to {
+    transform: scale(1.16) translateX(4%);
+  }
+}
+
+@keyframes animeVerticalReveal {
+  from {
+    transform: scale(1.16) translateY(-5%);
+  }
+  to {
+    transform: scale(1.16) translateY(5%);
+  }
+}
+
+@keyframes animeShake {
+  0%, 100% {
+    transform: scale(1.12) translate(0, 0);
+  }
+  20% {
+    transform: scale(1.12) translate(-5px, 3px);
+  }
+  40% {
+    transform: scale(1.12) translate(5px, -4px);
+  }
+  60% {
+    transform: scale(1.12) translate(-4px, -3px);
+  }
+  80% {
+    transform: scale(1.12) translate(4px, 4px);
+  }
+}
+
+.motion-push_in {
+  animation: animePushIn var(--shot-dur, 4s) ease-out forwards;
+}
+
+.motion-pull_out {
+  animation: animePullOut var(--shot-dur, 4s) ease-out forwards;
+}
+
+.motion-dramatic_zoom {
+  animation: animePushIn var(--shot-dur, 4s) cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.motion-pan_left {
+  animation: animePanLeft var(--shot-dur, 4s) linear forwards;
+}
+
+.motion-pan_right {
+  animation: animePanRight var(--shot-dur, 4s) linear forwards;
+}
+
+.motion-vertical_reveal {
+  animation: animeVerticalReveal var(--shot-dur, 4s) ease-in-out forwards;
+}
+
+.motion-action_shake {
+  animation: animeShake 0.32s linear infinite;
+}
+
+.motion-static {
+  transform: scale(1.02);
+}
+
+.anime-speed-lines {
+  background: repeating-conic-gradient(
+    from 0deg,
+    rgba(255, 255, 255, 0.16) 0deg 1.2deg,
+    transparent 1.2deg 6deg
+  );
+  -webkit-mask-image: radial-gradient(circle, transparent 36%, black 72%);
+  mask-image: radial-gradient(circle, transparent 36%, black 72%);
+}
