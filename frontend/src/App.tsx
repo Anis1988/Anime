@@ -4,13 +4,16 @@ import {
   Music,
   Plus,
   Save,
+  SlidersHorizontal,
   Sparkles,
+  Wand2,
   Youtube,
 } from "lucide-react";
 import { api } from "./api";
 import { AnimeStage } from "./components/AnimeStage";
 import { PanelBin } from "./components/PanelBin";
 import { ShotInspector } from "./components/ShotInspector";
+import { SimpleCreator } from "./components/SimpleCreator";
 import { YouTubeModal } from "./components/YouTubeModal";
 import type {
   AnimeStyle,
@@ -30,12 +33,14 @@ function formatRuntime(totalSeconds: number): string {
 }
 
 export const App: React.FC = () => {
+  const [mode, setMode] = useState<"simple" | "studio">("simple");
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [quickGenerating, setQuickGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
@@ -224,6 +229,25 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleQuickGenerate = async (files: File[]) => {
+    if (!project || !activeEpisode || files.length === 0) return;
+    setQuickGenerating(true);
+    setErrorBanner(null);
+    try {
+      const { episode: updatedEp, render_job } = await api.quickGenerate(files, activeEpisode.id);
+      setProject({
+        ...project,
+        episodes: project.episodes.map((e) => (e.id === updatedEp.id ? updatedEp : e)),
+      });
+      setSelectedShotId(updatedEp.shots[0]?.id ?? null);
+      setRenderStatus(render_job);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Quick video generation failed");
+    } finally {
+      setQuickGenerating(false);
+    }
+  };
+
   if (!project || !activeEpisode) {
     return (
       <div className="flex h-screen items-center justify-center bg-studio-canvas text-sm text-studio-muted">
@@ -234,6 +258,63 @@ export const App: React.FC = () => {
 
   const isRendering =
     renderStatus?.status === "queued" || renderStatus?.status === "rendering";
+
+  if (mode === "simple") {
+    return (
+      <div className="flex h-screen flex-col overflow-hidden bg-studio-canvas text-studio-ink">
+        <header className="flex h-14 shrink-0 items-center justify-between border-b bg-studio-surface px-5">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-studio-vermilion text-white">
+              <Clapperboard className="h-4 w-4" />
+            </div>
+            <span className="font-display text-sm font-bold tracking-tight">
+              AniForge Studio
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-1">
+            <button
+              type="button"
+              onClick={() => setMode("simple")}
+              className="flex items-center gap-1.5 rounded-md bg-studio-elevated px-3 py-1 text-xs font-semibold text-studio-ink"
+            >
+              <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
+              Simple
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("studio")}
+              className="flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Tune &amp; Direct
+            </button>
+          </div>
+        </header>
+
+        {errorBanner && (
+          <div className="flex items-center justify-between border-b border-studio-vermilion/40 bg-studio-vermilion/15 px-4 py-2 text-xs text-red-200">
+            <span>{errorBanner}</span>
+            <button
+              type="button"
+              onClick={() => setErrorBanner(null)}
+              className="underline hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <SimpleCreator
+          episode={activeEpisode}
+          renderStatus={renderStatus}
+          generating={quickGenerating}
+          onQuickGenerate={handleQuickGenerate}
+          onOpenTuneMode={() => setMode("studio")}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-studio-canvas text-studio-ink">
@@ -248,6 +329,16 @@ export const App: React.FC = () => {
               AniForge Studio
             </span>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setMode("simple")}
+            className="flex items-center gap-1 rounded-md border bg-studio-canvas px-2.5 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
+            title="Switch back to Simple 1-click mode"
+          >
+            <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
+            Simple
+          </button>
 
           <div className="h-5 w-px bg-studio-border" />
 

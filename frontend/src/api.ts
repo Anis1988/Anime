@@ -91,6 +91,18 @@ export const api = {
     return checkJson(await fetch(`/api/episodes/${episodeId}/render`, { method: "POST" }));
   },
 
+  async quickGenerate(
+    files: File[],
+    episodeId?: string
+  ): Promise<{ episode: Episode; render_job: RenderStatus }> {
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f));
+    if (episodeId) {
+      form.append("episode_id", episodeId);
+    }
+    return checkJson(await fetch("/api/quick-generate", { method: "POST", body: form }));
+  },
+
   async getRenderStatus(jobId: string): Promise<RenderStatus> {
     return checkJson(await fetch(`/api/renders/${jobId}`));
   },

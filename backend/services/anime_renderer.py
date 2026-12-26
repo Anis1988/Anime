@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import subprocess
 import textwrap
+import wave
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -200,6 +201,48 @@ def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int
         y = "ih/2-(ih/zoom/2)"
 
     return f"zoompan=z='{z}':x='{x}':y='{y}':d={f}:s={w}x{h}:fps={fps}"
+
+
+def _generate_default_ambient_bgm(duration_sec: float, out_path: Path) -> Path:
+    """
+    Synthesize a soft, warm cinematic anime ambient pad WAV so every generated video
+    has rich atmospheric audio even when no custom BGM track is uploaded.
+    """
+    sr = 48000
+    dur = max(3.0, duration_sec + 1.0)
+    n_samples = int(sr * dur)
+    t = np.linspace(0.0, dur, n_samples, endpoint=False, dtype=np.float32)
+
+    # Warm D-major-9th / F#m7 gentle anime chord progression (slowly breathing)
+    chord_freqs = (146.83, 220.00, 293.66, 369.99, 440.00, 554.37)
+    pad = np.zeros(n_samples, dtype=np.float32)
+    for i, freq in enumerate(chord_freqs):
+        lfo = 0.65 + 0.35 * np.sin(2.0 * np.pi * (0.09 + i * 0.031) * t + i * 1.1)
+        amp = 0.14 / (1.0 + i * 0.35)
+        pad += amp * lfo * np.sin(2.0 * np.pi * freq * t)
+
+    fade_in = min(int(sr * 1.2), n_samples // 3)
+    fade_out = min(int(sr * 1.5), n_samples // 3)
+    if fade_in > 0:
+        pad[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
+    if fade_out > 0:
+        pad[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+
+    peak = float(np.max(np.abs(pad))) or 1.0
+    pad = (pad / peak) * 0.35
+
+    shift = int(sr * 0.012)
+    right = np.roll(pad, shift)
+    stereo = np.stack([pad, right], axis=1)
+    pcm = np.clip(stereo * 32767.0, -32768, 32767).astype(np.int16)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return out_path
 
 
 def render_subtitle_overlay_png(
@@ -434,19 +477,19 @@ def render_episode(
     # 6. Final YouTube master pass (BGM mix + -14 LUFS loudness + faststart)
     final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
     bgm_path = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
-    has_bgm = bool(bgm_path and bgm_path.exists())
-
-    cmd = ["ffmpeg", "-y", "-i", str(raw_concat)]
-    if has_bgm:
-        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
-        vol = max(0.02, min(episode.bgm_volume, 0.8))
-        af_fc = (
-            f"[1:a]volume={vol:.2f}[bgm];"
-            f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
-        )
+    has_custom_bgm = bool(bgm_path and bgm_path.exists())
+    if not has_custom_bgm:
+        bgm_path = _generate_default_ambient_bgm(cursor_sec, work_dir / "default_ambient_bgm.wav")
+        bgm_vol = 0.16
     else:
-        af_fc = "[0:a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+        bgm_vol = max(0.02, min(episode.bgm_volume, 0.8))
+
+    cmd = ["ffmpeg", "-y", "-i", str(raw_concat), "-stream_loop", "-1", "-i", str(bgm_path)]
+    af_fc = (
+        f"[1:a]volume={bgm_vol:.2f}[bgm];"
+        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
+        f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+    )
 
     cmd.extend(
         [

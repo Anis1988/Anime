@@ -1,6 +1,6 @@
 # AniForge Studio — Manhwa-to-2D-Anime Production & YouTube Studio
 
-A local-first **2D Anime & Motion-Comic Studio** that turns vertical manhwa/webtoon chapters into styled **2D animated episodes** (from 60-second YouTube Shorts up to full 12-episode, 20–25 minute series) with multi-character neural voice acting, anime cel-shading, dynamic camera choreography, burned-in or closed-caption subtitles, and **one-click YouTube deployment**.
+A local-first **2D Anime & Motion-Comic Studio** with an ultra-simple **one-click default view**: drop 1 or more manhwa/comic pictures and automatically generate **one high-quality 1080p/4K video with voice acting, ambient soundtrack, and synced subtitles**. Switch to **Tune & Direct** anytime to customize individual character voices, dialogue, 2D anime cel-shading styles, camera moves, custom BGM, or one-click YouTube deployment.
 
 > Looking for a complete breakdown of every feature, style preset, camera move, and YouTube option? See **[GUIDE.md](./GUIDE.md)**.
 

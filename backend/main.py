@@ -173,6 +173,67 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
     raise HTTPException(status_code=404, detail="Shot not found")
 
 
+_AUTO_CAMERA_SEQUENCE = [
+    "push_in",
+    "pan_right",
+    "vertical_reveal",
+    "pull_out",
+    "dramatic_zoom",
+    "pan_left",
+]
+
+
+@app.post("/api/quick-generate")
+async def quick_generate_video(
+    files: list[UploadFile] = File(...),
+    episode_id: str = Form(default=""),
+) -> dict[str, Any]:
+    """
+    One-click Simple Mode endpoint:
+    Replaces the active episode's shots with the uploaded picture(s), auto-slices
+    comic pages/strips, reads speech bubbles via OCR, assigns smooth 2D anime camera
+    choreography, and immediately launches a high-quality video render with audio.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload at least one picture.")
+
+    project = _load_project()
+    ep = _find_episode(project, episode_id) if episode_id else project.episodes[0]
+    ep.shots = []
+    ep.burn_subtitles = True
+
+    shot_idx = 0
+    for upload in files:
+        raw_ext = Path(upload.filename or "panel.png").suffix or ".png"
+        tmp_path = WORK_DIR / f"quick_{uuid.uuid4().hex[:10]}{raw_ext}"
+        content = await upload.read()
+        tmp_path.write_bytes(content)
+
+        try:
+            panel_paths = slice_manhwa_strip(tmp_path, PANELS_DIR, auto_slice=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        for p_path in panel_paths:
+            detected_dialogue = extract_panel_dialogue(p_path)
+            camera_move = _AUTO_CAMERA_SEQUENCE[shot_idx % len(_AUTO_CAMERA_SEQUENCE)]
+            ep.shots.append(
+                Shot(
+                    id=uuid.uuid4().hex[:10],
+                    image_filename=p_path.name,
+                    image_url=f"/media/panels/{p_path.name}",
+                    camera_move=camera_move,
+                    transition="crossfade" if shot_idx > 0 else "cut",
+                    dialogue=detected_dialogue,
+                )
+            )
+            shot_idx += 1
+
+    _save_project(project)
+    render_job = start_render(ep.id)
+    return {"episode": ep, "render_job": render_job}
+
+
 @app.post("/api/episodes/{episode_id}/upload-bgm", response_model=Episode)
 async def upload_bgm(episode_id: str, file: UploadFile = File(...)) -> Episode:
     project = _load_project()
