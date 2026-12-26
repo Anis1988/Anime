@@ -13,6 +13,7 @@ frontend/.vite/
 # Local storage, renders & secrets
 backend/storage/
 video_generated/
+samples/
 backend/client_secrets.json
 backend/youtube_token.json
 *.mp4
