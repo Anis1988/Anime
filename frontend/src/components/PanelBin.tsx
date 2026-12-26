@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Copy, Scissors, Trash2, Upload } from "lucide-react";
+import { ArrowDown, ArrowUp, Copy, ScanText, Scissors, Trash2, Upload } from "lucide-react";
 import type { Shot } from "../types";
 
 interface PanelBinProps {
@@ -7,7 +7,7 @@ interface PanelBinProps {
   selectedShotId: string | null;
   uploading: boolean;
   onSelectShot: (id: string) => void;
-  onUploadPanels: (files: FileList, autoSlice: boolean) => void;
+  onUploadPanels: (files: FileList, autoSlice: boolean, autoOcr: boolean) => void;
   onMoveShot: (index: number, direction: -1 | 1) => void;
   onDuplicateShot: (index: number) => void;
   onDeleteShot: (id: string) => void;
@@ -25,10 +25,11 @@ export const PanelBin: React.FC<PanelBinProps> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [autoSlice, setAutoSlice] = useState(true);
+  const [autoOcr, setAutoOcr] = useState(true);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      onUploadPanels(e.target.files, autoSlice);
+      onUploadPanels(e.target.files, autoSlice, autoOcr);
       e.target.value = "";
     }
   };
@@ -59,7 +60,7 @@ export const PanelBin: React.FC<PanelBinProps> = ({
           className="flex w-full items-center justify-center gap-2 rounded-md bg-studio-elevated px-3 py-2.5 text-sm font-medium text-studio-ink transition hover:bg-studio-border disabled:opacity-50"
         >
           <Upload className="h-4 w-4 text-studio-vermilion" />
-          {uploading ? "Slicing chapters..." : "Import manhwa strips"}
+          {uploading ? "Slicing & reading bubbles..." : "Import manhwa / comic pages"}
         </button>
 
         <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-studio-muted">
@@ -70,7 +71,18 @@ export const PanelBin: React.FC<PanelBinProps> = ({
             className="rounded border-studio-border bg-studio-canvas accent-studio-vermilion"
           />
           <Scissors className="h-3.5 w-3.5 text-studio-cobalt" />
-          Auto-slice tall vertical strips
+          Auto-slice strips &amp; comic pages
+        </label>
+
+        <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-studio-muted">
+          <input
+            type="checkbox"
+            checked={autoOcr}
+            onChange={(e) => setAutoOcr(e.target.checked)}
+            className="rounded border-studio-border bg-studio-canvas accent-studio-vermilion"
+          />
+          <ScanText className="h-3.5 w-3.5 text-studio-vermilion" />
+          Auto-read speech bubbles (OCR)
         </label>
       </div>
 

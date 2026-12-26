@@ -40,14 +40,28 @@ export const api = {
     return checkJson(await fetch("/api/episodes", { method: "POST", body: form }));
   },
 
-  async uploadPanels(episodeId: string, files: FileList, autoSlice: boolean): Promise<Episode> {
+  async uploadPanels(
+    episodeId: string,
+    files: FileList,
+    autoSlice: boolean,
+    autoOcr: boolean
+  ): Promise<Episode> {
     const form = new FormData();
     Array.from(files).forEach((f) => form.append("files", f));
     form.append("auto_slice", String(autoSlice));
+    form.append("auto_ocr", String(autoOcr));
     return checkJson(
       await fetch(`/api/episodes/${episodeId}/upload-panels`, {
         method: "POST",
         body: form,
+      })
+    );
+  },
+
+  async ocrShot(episodeId: string, shotId: string): Promise<import("./types").Shot> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/shots/${shotId}/ocr`, {
+        method: "POST",
       })
     );
   },

@@ -14,19 +14,20 @@ AniForge Studio runs a 5-stage local production pipeline combining a **React + T
 Manhwa Strips / Panels
         │
         ▼
-1. Auto-Panel Slicer (OpenCV)
-   Detects horizontal/vertical gutters in long webtoon strips and extracts clean scene panels.
+1. Auto-Panel Slicer (OpenCV 2D Gutter Detection)
+   Detects horizontal and vertical gutters in both tall webtoon strips and standard A4
+   multi-panel comic pages, slicing them into clean individual scene panels.
         │
         ▼
-2. 2D Anime Cel-Shading & Grading Engine (OpenCV + Pillow)
-   Applies edge-preserving bilateral cel-shading, crisp ink line-art reinforcement,
-   color palettes (Shonen Vibrant, Dark Seinen, Ghibli Warm, Cyberpunk Neon),
-   and anime VFX overlays (speed lines, impact flashes, vignette).
+2. Automatic Speech-Bubble OCR & Cel-Shading Engine (Apple Vision / Tesseract + OpenCV)
+   Automatically reads comic speech bubbles into each shot's dialogue field on upload
+   (or on demand via "Read bubble"), then applies bilateral cel-shading, crisp ink line-art,
+   anime color palettes, and VFX overlays (speed lines, impact flashes, vignette).
         │
         ▼
 3. Multi-Character Voice & Subtitle Engine (Edge-TTS + macOS fallback)
    Synthesizes distinct character voices per shot, auto-fits shot duration to dialogue
-   + dramatic pauses, and generates synced .SRT (YouTube CC) and .ASS (anime burn-in) subtitles.
+   + dramatic pauses, and generates synced .SRT (YouTube CC) and burned-in anime subtitles.
         │
         ▼
 4. 2D Motion & Episode Composer (FFmpeg)
@@ -140,7 +141,8 @@ Anime/
 │   ├── models.py                 # Pydantic schemas (Series, Episodes, Shots, Voices)
 │   ├── requirements.txt          # Python dependencies
 │   └── services/
-│       ├── panel_slicer.py       # Auto-gutter detection for vertical manhwa strips
+│       ├── panel_slicer.py       # 2D auto-gutter detection for webtoon strips & A4 comic pages
+│       ├── ocr_engine.py         # Automatic speech-bubble OCR (Apple Vision + Tesseract fallback)
 │       ├── voice_engine.py       # Multi-character neural TTS + SRT/ASS subtitle builder
 │       ├── anime_renderer.py     # 2D cel-shading filter, camera motion & FFmpeg composer
 │       └── youtube_service.py    # Thumbnail generator, metadata packager & YouTube API uploader

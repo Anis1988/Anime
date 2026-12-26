@@ -12,11 +12,12 @@ This guide documents every feature inside **AniForge Studio** so you can go from
 
 ---
 
-## 2. Manhwa Ingestion & Auto-Panel Slicer
+## 2. Manhwa & Comic Ingestion, Auto-Panel Slicer & Speech-Bubble OCR
 
-- **Multi-Format Upload:** Upload individual comic panels (`.png`, `.jpg`, `.jpeg`, `.webp`) or tall vertical webtoon/manhwa chapter strips.
-- **Automatic Gutter Detection:** When **Auto-Slice Vertical Strips** is enabled, the OpenCV panel slicer scans each tall image for uniform white, black, or low-variance horizontal gutters and splits the strip into individual scene panels automatically.
-- **Smart Noise Filtering:** Automatically skips tiny divider strips or blank margins under a minimum height threshold so your panel bin stays clean.
+- **Multi-Format Upload:** Upload individual comic panels (`.png`, `.jpg`, `.jpeg`, `.webp`), tall vertical webtoon/manhwa chapter strips, or standard A4 multi-panel comic pages.
+- **2D Automatic Gutter Detection:** When **Auto-slice comic pages & strips** is enabled, the OpenCV panel slicer trims outer margins and scans for uniform horizontal row gutters and vertical column gutters, automatically slicing both tall webtoon strips and multi-panel A4 pages into individual anime shots.
+- **Automatic Speech-Bubble OCR:** When **Auto-read speech bubbles (OCR)** is enabled on upload, AniForge Studio reads speech-bubble dialogue directly into each shot's `Dialogue / narration` box using macOS Apple Vision neural OCR (with automatic Tesseract CLI fallback). You can also click **Read bubble** inside the Shot Director on any existing shot to re-scan its text on demand.
+- **Smart Noise Filtering:** Automatically skips tiny divider strips, page credits, URLs, and blank margins so your panel bin and dialogue boxes stay clean.
 - **Storyboard Reordering:** Reorder shots (`Move Up` / `Move Down`), duplicate key panels for reaction beats, or delete unwanted frames right from the left Panel Bin.
 
 ---

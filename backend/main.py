@@ -20,6 +20,7 @@ from models import (
     YouTubeDeployRequest,
 )
 from services.anime_renderer import render_episode
+from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
 from services.voice_engine import VOICE_MAP, synthesize_speech
 from services.youtube_service import (
@@ -128,6 +129,7 @@ async def upload_panels(
     episode_id: str,
     files: list[UploadFile] = File(...),
     auto_slice: bool = Form(default=True),
+    auto_ocr: bool = Form(default=True),
 ) -> Episode:
     project = _load_project()
     ep = _find_episode(project, episode_id)
@@ -144,16 +146,31 @@ async def upload_panels(
             tmp_path.unlink(missing_ok=True)
 
         for p_path in panel_paths:
+            detected_dialogue = extract_panel_dialogue(p_path) if auto_ocr else ""
             ep.shots.append(
                 Shot(
                     id=uuid.uuid4().hex[:10],
                     image_filename=p_path.name,
                     image_url=f"/media/panels/{p_path.name}",
+                    dialogue=detected_dialogue,
                 )
             )
 
     _save_project(project)
     return ep
+
+
+@app.post("/api/episodes/{episode_id}/shots/{shot_id}/ocr", response_model=Shot)
+def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    for shot in ep.shots:
+        if shot.id == shot_id:
+            panel_path = PANELS_DIR / shot.image_filename
+            shot.dialogue = extract_panel_dialogue(panel_path)
+            _save_project(project)
+            return shot
+    raise HTTPException(status_code=404, detail="Shot not found")
 
 
 @app.post("/api/episodes/{episode_id}/upload-bgm", response_model=Episode)

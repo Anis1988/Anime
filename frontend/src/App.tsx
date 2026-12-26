@@ -138,12 +138,16 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleUploadPanels = async (files: FileList, autoSlice: boolean) => {
+  const handleUploadPanels = async (
+    files: FileList,
+    autoSlice: boolean,
+    autoOcr: boolean
+  ) => {
     if (!project || !activeEpisode) return;
     setUploading(true);
     setErrorBanner(null);
     try {
-      const updatedEp = await api.uploadPanels(activeEpisode.id, files, autoSlice);
+      const updatedEp = await api.uploadPanels(activeEpisode.id, files, autoSlice, autoOcr);
       const next: SeriesProject = {
         ...project,
         episodes: project.episodes.map((e) => (e.id === updatedEp.id ? updatedEp : e)),
@@ -400,6 +404,7 @@ export const App: React.FC = () => {
         />
 
         <ShotInspector
+          episodeId={activeEpisode.id}
           shot={selectedShot}
           voices={voices}
           onChange={handleUpdateShot}

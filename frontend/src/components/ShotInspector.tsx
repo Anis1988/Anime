@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Volume2 } from "lucide-react";
+import { ScanText, Volume2 } from "lucide-react";
 import { api } from "../api";
 import type {
   CameraMove,
@@ -11,6 +11,7 @@ import type {
 } from "../types";
 
 interface ShotInspectorProps {
+  episodeId: string;
   shot: Shot | null;
   voices: VoiceOption[];
   onChange: (updated: Shot) => void;
@@ -42,8 +43,14 @@ const VFX_OPTIONS: { value: VfxOverlay; label: string }[] = [
   { value: "letterbox", label: "Cinema Letterbox" },
 ];
 
-export const ShotInspector: React.FC<ShotInspectorProps> = ({ shot, voices, onChange }) => {
+export const ShotInspector: React.FC<ShotInspectorProps> = ({
+  episodeId,
+  shot,
+  voices,
+  onChange,
+}) => {
   const [previewing, setPreviewing] = useState(false);
+  const [readingOcr, setReadingOcr] = useState(false);
 
   if (!shot) {
     return (
@@ -74,6 +81,18 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({ shot, voices, onCh
     }
   };
 
+  const handleReadBubble = async () => {
+    setReadingOcr(true);
+    try {
+      const updated = await api.ocrShot(episodeId, shot.id);
+      onChange(updated);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Speech-bubble OCR failed");
+    } finally {
+      setReadingOcr(false);
+    }
+  };
+
   return (
     <aside className="flex h-full w-80 shrink-0 flex-col overflow-y-auto border-l bg-studio-surface p-4">
       <h2 className="font-display text-sm font-semibold text-studio-ink">Shot Director</h2>
@@ -100,7 +119,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({ shot, voices, onCh
             <select
               value={shot.transition}
               onChange={(e) => update("transition", e.target.value as TransitionType)}
-              className="w-full rounded-md border bg-studio-canvas px-2 py-2 text-xs text-studio-ink"
+              className="w-full rounded-md border bg-studio-canvas px-2.5 py-2 text-xs text-studio-ink"
             >
               {TRANSITION_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -115,7 +134,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({ shot, voices, onCh
             <select
               value={shot.vfx}
               onChange={(e) => update("vfx", e.target.value as VfxOverlay)}
-              className="w-full rounded-md border bg-studio-canvas px-2 py-2 text-xs text-studio-ink"
+              className="w-full rounded-md border bg-studio-canvas px-2.5 py-2 text-xs text-studio-ink"
             >
               {VFX_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -191,17 +210,29 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({ shot, voices, onCh
             </div>
 
             <div>
-              <div className="mb-1 flex items-center justify-between">
+              <div className="mb-1 flex items-center justify-between gap-2">
                 <label className="text-xs text-studio-muted">Dialogue / narration</label>
-                <button
-                  type="button"
-                  disabled={previewing || !shot.dialogue.trim()}
-                  onClick={handlePreviewVoice}
-                  className="flex items-center gap-1 text-[11px] font-medium text-studio-cobalt hover:underline disabled:opacity-40"
-                >
-                  <Volume2 className="h-3.5 w-3.5" />
-                  {previewing ? "Synthesizing..." : "Preview voice"}
-                </button>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={readingOcr}
+                    onClick={handleReadBubble}
+                    title="Auto-read speech bubbles from this panel using OCR"
+                    className="flex items-center gap-1 text-[11px] font-medium text-studio-vermilion hover:underline disabled:opacity-40"
+                  >
+                    <ScanText className="h-3.5 w-3.5" />
+                    {readingOcr ? "Reading..." : "Read bubble"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={previewing || !shot.dialogue.trim()}
+                    onClick={handlePreviewVoice}
+                    className="flex items-center gap-1 text-[11px] font-medium text-studio-cobalt hover:underline disabled:opacity-40"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    {previewing ? "Synthesizing..." : "Preview voice"}
+                  </button>
+                </div>
               </div>
               <textarea
                 rows={4}
