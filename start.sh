@@ -45,7 +45,7 @@ for i in $(seq 1 20); do
 done
 
 cd "$FRONTEND_DIR"
-npm run dev -- --port "$FRONTEND_PORT" &
+npm run dev -- --host --port "$FRONTEND_PORT" &
 FRONTEND_PID=$!
 
 trap "echo 'Shutting down AniForge Studio...'; kill $BACKEND_PID $FRONTEND_PID 2>/dev/null || true" EXIT INT TERM
