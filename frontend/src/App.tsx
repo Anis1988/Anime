@@ -24,6 +24,7 @@ import type {
   ResolutionPreset,
   SeriesProject,
   Shot,
+  SubtitleStyle,
   VoiceOption,
 } from "./types";
 
@@ -564,8 +565,22 @@ export const App: React.FC = () => {
                 onChange={(e) => updateActiveEpisode({ burn_subtitles: e.target.checked })}
                 className="accent-studio-vermilion"
               />
-              Burn anime subtitles into video
+              Burn subtitles
             </label>
+            {activeEpisode.burn_subtitles && (
+              <select
+                value={activeEpisode.subtitle_style ?? "manga_ink"}
+                onChange={(e) =>
+                  updateActiveEpisode({ subtitle_style: e.target.value as SubtitleStyle })
+                }
+                title="Subtitle Style (No Background)"
+                className="rounded border bg-studio-canvas px-2 py-0.5 text-[11px] text-studio-ink"
+              >
+                <option value="manga_ink">Manga Style (No BG)</option>
+                <option value="anime_clean">Anime Clean (No BG)</option>
+                <option value="retro_gold">Retro Gold (No BG)</option>
+              </select>
+            )}
           </div>
 
           {renderStatus && (

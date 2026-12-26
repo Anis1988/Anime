@@ -23,6 +23,8 @@ export type AspectRatio = "16:9" | "9:16";
 
 export type ResolutionPreset = "1080p" | "4k";
 
+export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
+
 export type VoicePresetId =
   | "female"
   | "male"
@@ -59,6 +61,7 @@ export interface Episode {
   resolution: ResolutionPreset;
   fps: 24 | 30;
   burn_subtitles: boolean;
+  subtitle_style?: SubtitleStyle;
   bgm_filename: string | null;
   bgm_volume: number;
   shots: Shot[];

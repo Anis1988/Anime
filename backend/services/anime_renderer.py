@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from models import AnimeStyle, CameraMove, Episode, Shot, VfxOverlay
+from models import AnimeStyle, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
 from services.voice_engine import (
     build_subtitles,
     probe_audio_duration,
@@ -251,50 +251,142 @@ def render_subtitle_overlay_png(
     width: int,
     height: int,
     out_path: Path,
+    subtitle_style: SubtitleStyle = "manga_ink",
 ) -> Path:
-    """Render a transparent RGBA PNG subtitle card (works on all FFmpeg builds without libass)."""
+    """
+    Render a transparent, background-free RGBA PNG subtitle overlay.
+    Supports manga_ink (bold comic/manga lettering with thick black ink stroke),
+    anime_clean (Crunchyroll-style bold white sans), and retro_gold (90s OVA yellow).
+    """
+    import re
+
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    font_size = max(34, int(height * 0.042))
-    try:
-        font = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Bold.ttf", font_size)
-    except OSError:
+    # Strip optional inline [emotion] cues before burning into video
+    clean_dialogue = re.sub(
+        r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*",
+        "",
+        dialogue.strip(),
+        flags=re.IGNORECASE,
+    ).strip()
+    if not clean_dialogue:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(str(out_path), format="PNG")
+        return out_path
+
+    if subtitle_style == "manga_ink":
+        font_size = max(38, int(height * 0.046))
+        font_candidates = [
+            "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/ChalkboardSE.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+        ]
+        text_fill = (255, 255, 255, 255)
+        speaker_fill = (255, 214, 70, 255)
+        stroke_w = max(5, int(font_size * 0.14))
+        shadow_offset = max(4, int(font_size * 0.09))
+        body_text = clean_dialogue.upper()
+        max_chars = 32 if height > width else 50
+    elif subtitle_style == "retro_gold":
+        font_size = max(36, int(height * 0.044))
+        font_candidates = [
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]
+        text_fill = (255, 228, 94, 255)
+        speaker_fill = (255, 255, 255, 255)
+        stroke_w = max(4, int(font_size * 0.12))
+        shadow_offset = max(3, int(font_size * 0.07))
+        body_text = clean_dialogue
+        max_chars = 34 if height > width else 54
+    else:  # anime_clean
+        font_size = max(36, int(height * 0.044))
+        font_candidates = [
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]
+        text_fill = (255, 255, 255, 255)
+        speaker_fill = (255, 214, 70, 255)
+        stroke_w = max(4, int(font_size * 0.11))
+        shadow_offset = max(3, int(font_size * 0.07))
+        body_text = clean_dialogue
+        max_chars = 34 if height > width else 54
+
+    font = None
+    for fp in font_candidates:
+        try:
+            font = ImageFont.truetype(fp, font_size)
+            break
+        except OSError:
+            continue
+    if font is None:
         font = ImageFont.load_default()
 
-    prefix = f"{speaker.strip()}: " if speaker.strip() else ""
-    full_text = f"{prefix}{dialogue.strip()}"
-    max_chars = 36 if height > width else 58
-    lines = textwrap.wrap(full_text, width=max_chars)[:3]
+    speaker_label = (
+        speaker.strip().upper()
+        if (speaker.strip() and subtitle_style == "manga_ink")
+        else speaker.strip()
+    )
+    lines = textwrap.wrap(body_text, width=max_chars)[:3]
 
-    line_h = int(font_size * 1.28)
-    block_h = len(lines) * line_h
-    pad_x, pad_y = int(font_size * 0.65), int(font_size * 0.35)
-    bottom_margin = int(height * 0.065)
+    line_h = int(font_size * 1.26)
+    speaker_h = int(font_size * 1.05) if speaker_label else 0
+    block_h = speaker_h + len(lines) * line_h
+    bottom_margin = int(height * 0.06)
     top_y = height - bottom_margin - block_h
 
-    widths = []
-    for line in lines:
-        bbox = draw.textbbox((0, 0), line, font=font)
-        widths.append(bbox[2] - bbox[0])
-    max_w = max(widths) if widths else 200
-    box_x0 = max(24, (width - max_w) // 2 - pad_x)
-    box_x1 = min(width - 24, (width + max_w) // 2 + pad_x)
-    draw.rounded_rectangle(
-        [(box_x0, top_y - pad_y), (box_x1, top_y + block_h + pad_y)],
-        radius=12,
-        fill=(10, 12, 18, 175),
-    )
+    # Optional speaker tag floating cleanly above the subtitle (no box)
+    if speaker_label:
+        sp_font_size = max(24, int(font_size * 0.72))
+        try:
+            sp_font = ImageFont.truetype(font_candidates[0], sp_font_size)
+        except OSError:
+            sp_font = font
+        sp_stroke = max(3, int(stroke_w * 0.75))
+        sp_bbox = draw.textbbox((0, 0), speaker_label, font=sp_font, stroke_width=sp_stroke)
+        sp_w = sp_bbox[2] - sp_bbox[0]
+        sp_x = (width - sp_w) // 2
+        draw.text(
+            (sp_x + shadow_offset // 2, top_y + shadow_offset // 2),
+            speaker_label,
+            fill=(0, 0, 0, 210),
+            font=sp_font,
+            stroke_width=sp_stroke,
+            stroke_fill=(0, 0, 0, 210),
+        )
+        draw.text(
+            (sp_x, top_y),
+            speaker_label,
+            fill=speaker_fill,
+            font=sp_font,
+            stroke_width=sp_stroke,
+            stroke_fill=(0, 0, 0, 255),
+        )
 
+    # Draw crisp ink-outlined subtitle lines directly on transparent canvas (ZERO background box)
     for i, line in enumerate(lines):
-        lw = widths[i]
+        bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
+        lw = bbox[2] - bbox[0]
         tx = (width - lw) // 2
-        ty = top_y + i * line_h
-        for dx in (-2, 0, 2):
-            for dy in (-2, 0, 2):
-                if dx != 0 or dy != 0:
-                    draw.text((tx + dx, ty + dy), line, fill=(0, 0, 0, 255), font=font)
-        draw.text((tx, ty), line, fill=(255, 255, 255, 255), font=font)
+        ty = top_y + speaker_h + i * line_h
+        draw.text(
+            (tx + shadow_offset, ty + shadow_offset),
+            line,
+            fill=(0, 0, 0, 220),
+            font=font,
+            stroke_width=stroke_w,
+            stroke_fill=(0, 0, 0, 220),
+        )
+        draw.text(
+            (tx, ty),
+            line,
+            fill=text_fill,
+            font=font,
+            stroke_width=stroke_w,
+            stroke_fill=(0, 0, 0, 255),
+        )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(str(out_path), format="PNG")
@@ -385,6 +477,7 @@ def render_episode(
                 target_w,
                 target_h,
                 work_dir / f"sub_{idx:04d}.png",
+                subtitle_style=episode.subtitle_style,
             )
 
         vf_core = ",".join(vfilters)

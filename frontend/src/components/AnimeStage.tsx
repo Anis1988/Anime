@@ -123,19 +123,45 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
                 </>
               )}
 
-              {/* Burned-in Anime Subtitle Preview */}
-              {episode.burn_subtitles && selectedShot.dialogue.trim() && (
-                <div className="pointer-events-none absolute inset-x-8 bottom-6 flex justify-center">
-                  <div className="max-w-2xl rounded bg-black/55 px-4 py-1.5 text-center text-base font-bold tracking-wide text-white drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)]">
+              {/* Burned-in Manga / Anime Subtitle Preview (No Background Box) */}
+              {episode.burn_subtitles && selectedShot.dialogue.trim() && (() => {
+                const subStyle = episode.subtitle_style ?? "manga_ink";
+                const isManga = subStyle === "manga_ink";
+                const isGold = subStyle === "retro_gold";
+                const cleanText = selectedShot.dialogue
+                  .replace(/^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*/i, "")
+                  .trim();
+                return (
+                  <div className="pointer-events-none absolute inset-x-8 bottom-6 flex flex-col items-center">
                     {selectedShot.speaker_name && (
-                      <span className="mr-1.5 text-amber-300">
-                        {selectedShot.speaker_name}:
-                      </span>
+                      <div
+                        className="mb-0.5 text-xs font-extrabold tracking-wider text-amber-300"
+                        style={{
+                          fontFamily: isManga ? "'Comic Sans MS', 'Chalkboard SE', sans-serif" : undefined,
+                          textShadow:
+                            "-2px -2px 0 #000, 2px -2px 0 #000, -2px 2px 0 #000, 2px 2px 0 #000, 0 3px 4px #000",
+                        }}
+                      >
+                        {isManga ? selectedShot.speaker_name.toUpperCase() : selectedShot.speaker_name}
+                      </div>
                     )}
-                    {selectedShot.dialogue}
+                    <div
+                      className={`max-w-2xl px-2 text-center text-lg font-extrabold leading-snug tracking-wide ${
+                        isGold ? "text-amber-200" : "text-white"
+                      } ${isManga ? "uppercase" : ""}`}
+                      style={{
+                        fontFamily: isManga
+                          ? "'Comic Sans MS', 'Chalkboard SE', sans-serif"
+                          : "'Trebuchet MS', sans-serif",
+                        textShadow:
+                          "-2.5px -2.5px 0 #000, 2.5px -2.5px 0 #000, -2.5px 2.5px 0 #000, 2.5px 2.5px 0 #000, 0 4px 5px rgba(0,0,0,0.95)",
+                      }}
+                    >
+                      {cleanText}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </>
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-studio-muted">

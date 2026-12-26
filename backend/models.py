@@ -30,6 +30,8 @@ AspectRatio = Literal["16:9", "9:16"]
 
 ResolutionPreset = Literal["1080p", "4k"]
 
+SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
+
 VoicePresetId = Literal[
     "female",
     "male",
@@ -68,6 +70,7 @@ class Episode(BaseModel):
     resolution: ResolutionPreset = "1080p"
     fps: Literal[24, 30] = 24
     burn_subtitles: bool = True
+    subtitle_style: SubtitleStyle = "manga_ink"
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
     shots: list[Shot] = Field(default_factory=list)
