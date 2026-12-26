@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Clapperboard,
+  Download,
   Music,
   Plus,
   Save,
@@ -41,6 +42,7 @@ export const App: React.FC = () => {
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [quickGenerating, setQuickGenerating] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
@@ -232,19 +234,52 @@ export const App: React.FC = () => {
   const handleQuickGenerate = async (files: File[]) => {
     if (!project || !activeEpisode || files.length === 0) return;
     setQuickGenerating(true);
+    setUploadProgressText("Preparing high-quality episode...");
     setErrorBanner(null);
     try {
-      const { episode: updatedEp, render_job } = await api.quickGenerate(files, activeEpisode.id);
+      // Chunked upload batches (max 8 files or 20 MB per request) so 1-2 GB manhwa chapters upload cleanly
+      const batches: File[][] = [];
+      let currentBatch: File[] = [];
+      let currentBytes = 0;
+      const MAX_BATCH_BYTES = 20 * 1024 * 1024;
+      const MAX_BATCH_FILES = 8;
+
+      for (const file of files) {
+        if (
+          currentBatch.length > 0 &&
+          (currentBatch.length >= MAX_BATCH_FILES || currentBytes + file.size > MAX_BATCH_BYTES)
+        ) {
+          batches.push(currentBatch);
+          currentBatch = [];
+          currentBytes = 0;
+        }
+        currentBatch.push(file);
+        currentBytes += file.size;
+      }
+      if (currentBatch.length > 0) batches.push(currentBatch);
+
+      let latestEp = await api.resetEpisodeShots(activeEpisode.id);
+      for (let i = 0; i < batches.length; i++) {
+        setUploadProgressText(
+          `Uploading, slicing & reading bubbles (batch ${i + 1}/${batches.length})...`
+        );
+        latestEp = await api.uploadPanels(activeEpisode.id, batches[i], true, true);
+      }
+
       setProject({
         ...project,
-        episodes: project.episodes.map((e) => (e.id === updatedEp.id ? updatedEp : e)),
+        episodes: project.episodes.map((e) => (e.id === latestEp.id ? latestEp : e)),
       });
-      setSelectedShotId(updatedEp.shots[0]?.id ?? null);
-      setRenderStatus(render_job);
+      setSelectedShotId(latestEp.shots[0]?.id ?? null);
+
+      setUploadProgressText("Starting high-quality video render...");
+      const job = await api.startRender(activeEpisode.id);
+      setRenderStatus(job);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Quick video generation failed");
     } finally {
       setQuickGenerating(false);
+      setUploadProgressText(null);
     }
   };
 
@@ -309,6 +344,7 @@ export const App: React.FC = () => {
           episode={activeEpisode}
           renderStatus={renderStatus}
           generating={quickGenerating}
+          uploadProgressText={uploadProgressText}
           onQuickGenerate={handleQuickGenerate}
           onOpenTuneMode={() => setMode("studio")}
         />
@@ -430,7 +466,7 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        {/* Right Render & YouTube Deploy Actions */}
+        {/* Right Render, Download & YouTube Deploy Actions */}
         <div className="flex items-center gap-2">
           <span className="flex items-center gap-1 text-[11px] text-studio-muted">
             <Save className="h-3 w-3" />
@@ -446,6 +482,18 @@ export const App: React.FC = () => {
             <Sparkles className="h-3.5 w-3.5" />
             {isRendering ? `Rendering ${renderStatus?.progress ?? 0}%` : "Render Episode"}
           </button>
+
+          {(activeEpisode.last_render_video_url || renderStatus?.video_url) && !isRendering && (
+            <a
+              href={api.getDownloadUrl(activeEpisode.id)}
+              download
+              title="Download high-quality MP4 (also saved locally in video_generated/)"
+              className="flex items-center gap-1.5 rounded-md border bg-studio-elevated px-3 py-1.5 text-xs font-semibold text-studio-ink hover:bg-studio-border"
+            >
+              <Download className="h-3.5 w-3.5 text-emerald-400" />
+              Download Video
+            </a>
+          )}
 
           <button
             type="button"

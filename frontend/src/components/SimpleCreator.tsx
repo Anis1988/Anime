@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Download,
   Film,
+  FolderCheck,
   ImagePlus,
   Loader2,
   SlidersHorizontal,
@@ -9,20 +10,29 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import type { Episode, RenderStatus } from "../types";
 
 interface SimpleCreatorProps {
   episode: Episode;
   renderStatus: RenderStatus | null;
   generating: boolean;
+  uploadProgressText: string | null;
   onQuickGenerate: (files: File[]) => void;
   onOpenTuneMode: () => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
   episode,
   renderStatus,
   generating,
+  uploadProgressText,
   onQuickGenerate,
   onOpenTuneMode,
 }) => {
@@ -30,12 +40,18 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
 
+  // Only create thumbnail object URLs for the first 30 files so 1-2 GB (hundreds of pages) stays snappy
   const previews = useMemo(
     () =>
-      selectedFiles.map((file) => ({
+      selectedFiles.slice(0, 30).map((file) => ({
         file,
         url: URL.createObjectURL(file),
       })),
+    [selectedFiles]
+  );
+
+  const totalBytes = useMemo(
+    () => selectedFiles.reduce((acc, f) => acc + f.size, 0),
     [selectedFiles]
   );
 
@@ -74,8 +90,12 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
             Manhwa to Video
           </h1>
           <p className="mt-2 text-sm text-studio-muted">
-            Drop 1 or more pictures. We auto-slice panels, read speech bubbles, add voice &amp;
-            soundtrack, and render one high-quality video.
+            Drop 1 picture or a full 1–2 GB manhwa chapter. Auto-slices panels, reads speech
+            bubbles, picks matching character voices, and saves one high-quality MP4 locally in{" "}
+            <code className="rounded bg-studio-elevated px-1.5 py-0.5 text-xs text-studio-ink">
+              video_generated/
+            </code>
+            .
           </p>
         </div>
 
@@ -118,16 +138,18 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
               Click to choose manhwa / comic pictures, or drag &amp; drop here
             </p>
             <p className="mt-1 text-xs text-studio-muted">
-              PNG, JPG, or WebP · Single panel, full A4 pages, or tall webtoon strips
+              PNG, JPG, or WebP · Supports single panels, A4 pages, or full 1–2 GB chapters
             </p>
           </div>
 
           {/* Selected Pictures Strip */}
-          {previews.length > 0 && (
+          {selectedFiles.length > 0 && (
             <div className="mt-5">
               <div className="mb-2 flex items-center justify-between text-xs text-studio-muted">
                 <span>
-                  {previews.length} {previews.length === 1 ? "picture" : "pictures"} ready
+                  {selectedFiles.length}{" "}
+                  {selectedFiles.length === 1 ? "picture" : "pictures"} ready (
+                  {formatBytes(totalBytes)})
                 </span>
                 <button
                   type="button"
@@ -166,6 +188,11 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
                     )}
                   </div>
                 ))}
+                {selectedFiles.length > 30 && (
+                  <div className="flex h-24 w-24 shrink-0 items-center justify-center rounded-lg border border-dashed bg-studio-canvas px-2 text-center font-mono text-xs text-studio-muted">
+                    +{selectedFiles.length - 30} more
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -182,8 +209,8 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
                   {generating
-                    ? "Slicing panels & reading speech bubbles..."
-                    : `${renderStatus?.stage || "Rendering video..."} (${renderStatus?.progress ?? 0}%)`}
+                    ? uploadProgressText || "Uploading, slicing & reading speech bubbles..."
+                    : `${renderStatus?.stage || "Rendering high-quality video..."} (${renderStatus?.progress ?? 0}%)`}
                 </>
               ) : (
                 <>
@@ -197,7 +224,7 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
               <div className="h-2 w-full overflow-hidden rounded-full bg-studio-canvas">
                 <div
                   className="h-full bg-studio-cobalt transition-all duration-300"
-                  style={{ width: `${generating ? 8 : Math.max(10, renderStatus?.progress ?? 10)}%` }}
+                  style={{ width: `${generating ? 12 : Math.max(12, renderStatus?.progress ?? 12)}%` }}
                 />
               </div>
             )}
@@ -213,15 +240,17 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
         {/* Rendered Video Player & Tune Shortcut */}
         {readyVideoUrl && !isRendering && (
           <section className="rounded-2xl border bg-studio-surface p-5 shadow-xl">
-            <div className="mb-3 flex items-center justify-between">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Film className="h-4 w-4 text-studio-cobalt" />
                 <h2 className="font-display text-sm font-semibold text-studio-ink">
-                  Your Video is Ready
+                  Your High-Quality Video is Ready
                 </h2>
               </div>
-              <span className="font-mono text-xs text-studio-muted">
-                {episode.shots.length} shots · {episode.resolution.toUpperCase()} · Audio + Subtitles
+              <span className="flex items-center gap-1.5 font-mono text-xs text-studio-muted">
+                <FolderCheck className="h-3.5 w-3.5 text-emerald-400" />
+                Saved in video_generated/ · {episode.shots.length} shots ·{" "}
+                {episode.resolution.toUpperCase()}
               </span>
             </div>
 
@@ -235,7 +264,7 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <a
-                href={readyVideoUrl}
+                href={api.getDownloadUrl(episode.id)}
                 download
                 className="flex items-center gap-2 rounded-lg bg-studio-cobalt px-4 py-2 text-xs font-semibold text-white transition hover:brightness-110"
               >

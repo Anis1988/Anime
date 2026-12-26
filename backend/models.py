@@ -31,6 +31,10 @@ AspectRatio = Literal["16:9", "9:16"]
 ResolutionPreset = Literal["1080p", "4k"]
 
 VoicePresetId = Literal[
+    "female",
+    "male",
+    "little_girl",
+    "little_boy",
     "narrator",
     "protagonist",
     "female_lead",

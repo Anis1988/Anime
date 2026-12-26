@@ -40,9 +40,15 @@ export const api = {
     return checkJson(await fetch("/api/episodes", { method: "POST", body: form }));
   },
 
+  async resetEpisodeShots(episodeId: string): Promise<Episode> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/reset-shots`, { method: "POST" })
+    );
+  },
+
   async uploadPanels(
     episodeId: string,
-    files: FileList,
+    files: FileList | File[],
     autoSlice: boolean,
     autoOcr: boolean
   ): Promise<Episode> {
@@ -56,6 +62,10 @@ export const api = {
         body: form,
       })
     );
+  },
+
+  getDownloadUrl(episodeId: string): string {
+    return `/api/episodes/${episodeId}/download`;
   },
 
   async ocrShot(episodeId: string, shotId: string): Promise<import("./types").Shot> {

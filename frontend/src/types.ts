@@ -24,6 +24,10 @@ export type AspectRatio = "16:9" | "9:16";
 export type ResolutionPreset = "1080p" | "4k";
 
 export type VoicePresetId =
+  | "female"
+  | "male"
+  | "little_girl"
+  | "little_boy"
   | "narrator"
   | "protagonist"
   | "female_lead"

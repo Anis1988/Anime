@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import uuid
 from pathlib import Path
@@ -22,7 +23,7 @@ from models import (
 from services.anime_renderer import render_episode
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
-from services.voice_engine import VOICE_MAP, synthesize_speech
+from services.voice_engine import VOICE_MAP, infer_character_voice, synthesize_speech
 from services.youtube_service import (
     export_youtube_bundle,
     generate_youtube_thumbnail,
@@ -30,10 +31,12 @@ from services.youtube_service import (
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = BACKEND_ROOT.parent
 STORAGE_DIR = BACKEND_ROOT / "storage"
 PANELS_DIR = STORAGE_DIR / "panels"
 BGM_DIR = STORAGE_DIR / "bgm"
-RENDERS_DIR = STORAGE_DIR / "renders"
+# Store all generated videos at the root level of the project under video_generated/
+RENDERS_DIR = PROJECT_ROOT / "video_generated"
 EXPORTS_DIR = STORAGE_DIR / "exports"
 WORK_DIR = STORAGE_DIR / "work"
 PREVIEWS_DIR = STORAGE_DIR / "previews"
@@ -57,6 +60,26 @@ app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="rende
 app.mount("/media/previews", StaticFiles(directory=str(PREVIEWS_DIR)), name="previews")
 
 RENDER_JOBS: dict[str, RenderStatus] = {}
+
+_AUTO_CAMERA_SEQUENCE = [
+    "push_in",
+    "pan_right",
+    "vertical_reveal",
+    "pull_out",
+    "dramatic_zoom",
+    "pan_left",
+]
+
+
+async def _stream_upload_to_path(upload: UploadFile, dest: Path) -> None:
+    """Stream uploaded files in 1 MB chunks to disk so 1-2 GB manhwa uploads never exhaust RAM."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as out_f:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            out_f.write(chunk)
 
 
 def _load_project() -> SeriesProject:
@@ -89,6 +112,7 @@ def _find_episode(project: SeriesProject, episode_id: str) -> Episode:
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "video_output_dir": str(RENDERS_DIR),
         "youtube_oauth_configured": (BACKEND_ROOT / "client_secrets.json").exists(),
         "voices": [
             {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
@@ -124,6 +148,17 @@ def create_episode(title: str = Form(default="")) -> Episode:
     return ep
 
 
+@app.post("/api/episodes/{episode_id}/reset-shots", response_model=Episode)
+def reset_episode_shots(episode_id: str) -> Episode:
+    """Clear an episode's shots before a chunked multi-batch (up to 1-2 GB) upload."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    ep.shots = []
+    ep.burn_subtitles = True
+    _save_project(project)
+    return ep
+
+
 @app.post("/api/episodes/{episode_id}/upload-panels", response_model=Episode)
 async def upload_panels(
     episode_id: str,
@@ -135,10 +170,10 @@ async def upload_panels(
     ep = _find_episode(project, episode_id)
 
     for upload in files:
-        raw_ext = Path(upload.filename or "panel.png").suffix or ".png"
+        raw_name = upload.filename or "panel.png"
+        raw_ext = Path(raw_name).suffix or ".png"
         tmp_path = WORK_DIR / f"upload_{uuid.uuid4().hex[:10]}{raw_ext}"
-        content = await upload.read()
-        tmp_path.write_bytes(content)
+        await _stream_upload_to_path(upload, tmp_path)
 
         try:
             panel_paths = slice_manhwa_strip(tmp_path, PANELS_DIR, auto_slice=auto_slice)
@@ -146,12 +181,21 @@ async def upload_panels(
             tmp_path.unlink(missing_ok=True)
 
         for p_path in panel_paths:
+            idx = len(ep.shots)
             detected_dialogue = extract_panel_dialogue(p_path) if auto_ocr else ""
+            inferred_voice = infer_character_voice(
+                dialogue=detected_dialogue,
+                filename_hint=raw_name,
+            )
+            camera_move = _AUTO_CAMERA_SEQUENCE[idx % len(_AUTO_CAMERA_SEQUENCE)]
             ep.shots.append(
                 Shot(
                     id=uuid.uuid4().hex[:10],
                     image_filename=p_path.name,
                     image_url=f"/media/panels/{p_path.name}",
+                    camera_move=camera_move,
+                    transition="crossfade" if idx > 0 else "cut",
+                    voice_preset=inferred_voice,
                     dialogue=detected_dialogue,
                 )
             )
@@ -168,19 +212,15 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
         if shot.id == shot_id:
             panel_path = PANELS_DIR / shot.image_filename
             shot.dialogue = extract_panel_dialogue(panel_path)
+            inferred = infer_character_voice(
+                dialogue=shot.dialogue,
+                speaker_name=shot.speaker_name,
+            )
+            if shot.voice_preset == "narrator" and inferred != "narrator":
+                shot.voice_preset = inferred
             _save_project(project)
             return shot
     raise HTTPException(status_code=404, detail="Shot not found")
-
-
-_AUTO_CAMERA_SEQUENCE = [
-    "push_in",
-    "pan_right",
-    "vertical_reveal",
-    "pull_out",
-    "dramatic_zoom",
-    "pan_left",
-]
 
 
 @app.post("/api/quick-generate")
@@ -190,9 +230,10 @@ async def quick_generate_video(
 ) -> dict[str, Any]:
     """
     One-click Simple Mode endpoint:
-    Replaces the active episode's shots with the uploaded picture(s), auto-slices
-    comic pages/strips, reads speech bubbles via OCR, assigns smooth 2D anime camera
-    choreography, and immediately launches a high-quality video render with audio.
+    Streams uploaded picture(s), auto-slices comic pages/strips, reads speech bubbles
+    via OCR, assigns character-appropriate voices (female/male/little_girl/little_boy)
+    and smooth 2D anime camera choreography, and launches a high-quality render into
+    project-root video_generated/.
     """
     if not files:
         raise HTTPException(status_code=400, detail="Upload at least one picture.")
@@ -204,10 +245,10 @@ async def quick_generate_video(
 
     shot_idx = 0
     for upload in files:
-        raw_ext = Path(upload.filename or "panel.png").suffix or ".png"
+        raw_name = upload.filename or "panel.png"
+        raw_ext = Path(raw_name).suffix or ".png"
         tmp_path = WORK_DIR / f"quick_{uuid.uuid4().hex[:10]}{raw_ext}"
-        content = await upload.read()
-        tmp_path.write_bytes(content)
+        await _stream_upload_to_path(upload, tmp_path)
 
         try:
             panel_paths = slice_manhwa_strip(tmp_path, PANELS_DIR, auto_slice=True)
@@ -216,6 +257,10 @@ async def quick_generate_video(
 
         for p_path in panel_paths:
             detected_dialogue = extract_panel_dialogue(p_path)
+            inferred_voice = infer_character_voice(
+                dialogue=detected_dialogue,
+                filename_hint=raw_name,
+            )
             camera_move = _AUTO_CAMERA_SEQUENCE[shot_idx % len(_AUTO_CAMERA_SEQUENCE)]
             ep.shots.append(
                 Shot(
@@ -224,6 +269,7 @@ async def quick_generate_video(
                     image_url=f"/media/panels/{p_path.name}",
                     camera_move=camera_move,
                     transition="crossfade" if shot_idx > 0 else "cut",
+                    voice_preset=inferred_voice,
                     dialogue=detected_dialogue,
                 )
             )
@@ -242,7 +288,7 @@ async def upload_bgm(episode_id: str, file: UploadFile = File(...)) -> Episode:
     ext = Path(file.filename or "bgm.mp3").suffix or ".mp3"
     bgm_name = f"bgm_{episode_id}_{uuid.uuid4().hex[:6]}{ext}"
     bgm_path = BGM_DIR / bgm_name
-    bgm_path.write_bytes(await file.read())
+    await _stream_upload_to_path(file, bgm_path)
     ep.bgm_filename = bgm_name
 
     _save_project(project)
@@ -273,7 +319,7 @@ def start_render(episode_id: str) -> RenderStatus:
         episode_id=episode_id,
         status="queued",
         progress=0,
-        stage="Queued for 2D anime rendering...",
+        stage="Queued for high-quality 2D anime rendering...",
     )
     RENDER_JOBS[job_id] = status
 
@@ -285,8 +331,8 @@ def start_render(episode_id: str) -> RenderStatus:
             job.progress = pct
             job.stage = stage
 
+        job_work = WORK_DIR / f"job_{job_id}"
         try:
-            job_work = WORK_DIR / f"job_{job_id}"
             outputs = render_episode(
                 episode=ep,
                 panels_dir=PANELS_DIR,
@@ -316,7 +362,7 @@ def start_render(episode_id: str) -> RenderStatus:
 
             job.status = "completed"
             job.progress = 100
-            job.stage = "Episode mastered & ready for YouTube!"
+            job.stage = "Saved in video_generated/ & ready to download!"
             job.video_url = video_url
             job.srt_url = srt_url
             job.thumbnail_url = thumb_url
@@ -324,9 +370,29 @@ def start_render(episode_id: str) -> RenderStatus:
             job.status = "failed"
             job.error = str(exc)
             job.stage = "Render failed"
+        finally:
+            shutil.rmtree(job_work, ignore_errors=True)
 
     threading.Thread(target=_run_job, daemon=True).start()
     return status
+
+
+@app.get("/api/episodes/{episode_id}/download")
+def download_episode_video(episode_id: str) -> FileResponse:
+    """Directly download the latest rendered high-quality MP4 from video_generated/."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    if not ep.last_render_path:
+        raise HTTPException(status_code=404, detail="No rendered video yet. Render the episode first.")
+    video_path = Path(ep.last_render_path)
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Rendered video file not found in video_generated/.")
+    return FileResponse(
+        path=str(video_path),
+        media_type="video/mp4",
+        filename=video_path.name,
+        content_disposition_type="attachment",
+    )
 
 
 @app.get("/api/renders/{job_id}", response_model=RenderStatus)

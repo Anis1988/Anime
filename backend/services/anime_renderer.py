@@ -205,11 +205,11 @@ def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int
 
 def _generate_default_ambient_bgm(duration_sec: float, out_path: Path) -> Path:
     """
-    Synthesize a soft, warm cinematic anime ambient pad WAV so every generated video
-    has rich atmospheric audio even when no custom BGM track is uploaded.
+    Synthesize a seamless, memory-efficient 24-second loopable cinematic anime ambient
+    pad WAV (~4.5 MB RAM even for 2-hour / 2 GB manhwa renders) looped cleanly by FFmpeg.
     """
     sr = 48000
-    dur = max(3.0, duration_sec + 1.0)
+    dur = min(24.0, max(4.0, duration_sec + 1.0))
     n_samples = int(sr * dur)
     t = np.linspace(0.0, dur, n_samples, endpoint=False, dtype=np.float32)
 
@@ -417,9 +417,9 @@ def render_episode(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "medium",
+                "fast",
                 "-crf",
-                "19",
+                "17",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -433,6 +433,12 @@ def render_episode(
         )
 
         res = subprocess.run(cmd, capture_output=True, text=True)
+        # Immediately free temporary per-shot frames/audio so 1-2 GB manhwa renders stay low-disk
+        styled_frame.unlink(missing_ok=True)
+        if sub_png:
+            sub_png.unlink(missing_ok=True)
+        if voice_path:
+            voice_path.unlink(missing_ok=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg shot render failed: {res.stderr[-500:]}")
         shot_clips.append(clip_path)
