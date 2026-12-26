@@ -4,9 +4,8 @@ import {
   Download,
   Music,
   Plus,
-  Save,
+  RefreshCw,
   SlidersHorizontal,
-  Sparkles,
   Wand2,
   Youtube,
 } from "lucide-react";
@@ -24,18 +23,12 @@ import type {
   ResolutionPreset,
   SeriesProject,
   Shot,
-  SubtitleStyle,
   VoiceOption,
 } from "./types";
 
-function formatRuntime(totalSeconds: number): string {
-  const mins = Math.floor(totalSeconds / 60);
-  const secs = Math.floor(totalSeconds % 60);
-  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
-
 export const App: React.FC = () => {
   const [mode, setMode] = useState<"simple" | "studio">("simple");
+  const [stageMode, setStageMode] = useState<"video" | "live">("video");
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
@@ -44,8 +37,9 @@ export const App: React.FC = () => {
   const [uploading, setUploading] = useState(false);
   const [quickGenerating, setQuickGenerating] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
+  const [renderVersion, setRenderVersion] = useState(1);
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
@@ -57,10 +51,12 @@ export const App: React.FC = () => {
         setVoices(health.voices);
         setOauthConfigured(health.youtube_oauth_configured);
         if (proj.episodes.length > 0) {
-          setActiveEpisodeId(proj.episodes[0].id);
-          if (proj.episodes[0].shots.length > 0) {
-            setSelectedShotId(proj.episodes[0].shots[0].id);
+          const ep = proj.episodes[0];
+          setActiveEpisodeId(ep.id);
+          if (ep.shots.length > 0) {
+            setSelectedShotId(ep.shots[0].id);
           }
+          setStageMode(ep.last_render_video_url ? "video" : "live");
         }
       })
       .catch((err) => {
@@ -72,7 +68,7 @@ export const App: React.FC = () => {
       });
   }, []);
 
-  // Poll render status while rendering
+  // Poll render status while rendering; auto-switch to Rendered Video on finish
   useEffect(() => {
     if (!renderStatus || renderStatus.status === "completed" || renderStatus.status === "failed") {
       return;
@@ -84,11 +80,14 @@ export const App: React.FC = () => {
         if (next.status === "completed") {
           const fresh = await api.getProject();
           setProject(fresh);
+          setHasUnsavedEdits(false);
+          setRenderVersion((v) => v + 1);
+          setStageMode("video");
         }
       } catch {
         // ignore transient poll error
       }
-    }, 1200);
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [renderStatus]);
 
@@ -105,25 +104,19 @@ export const App: React.FC = () => {
   const selectedShot =
     activeEpisode && selectedShotIndex >= 0 ? activeEpisode.shots[selectedShotIndex] : null;
 
-  const totalRuntime = useMemo(() => {
-    if (!activeEpisode) return 0;
-    return activeEpisode.shots.reduce((acc, s) => acc + s.duration_sec, 0);
-  }, [activeEpisode]);
-
   const persistProject = async (updated: SeriesProject) => {
     setProject(updated);
-    setSaving(true);
     try {
       await api.saveProject(updated);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to save project");
-    } finally {
-      setSaving(false);
     }
   };
 
   const updateActiveEpisode = (patch: Partial<Episode>) => {
     if (!project || !activeEpisode) return;
+    setHasUnsavedEdits(true);
+    setStageMode("live");
     const updated: SeriesProject = {
       ...project,
       episodes: project.episodes.map((ep) =>
@@ -141,6 +134,8 @@ export const App: React.FC = () => {
       setProject(next);
       setActiveEpisodeId(ep.id);
       setSelectedShotId(null);
+      setHasUnsavedEdits(false);
+      setStageMode("live");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Could not add episode");
     }
@@ -161,6 +156,8 @@ export const App: React.FC = () => {
         episodes: project.episodes.map((e) => (e.id === updatedEp.id ? updatedEp : e)),
       };
       setProject(next);
+      setHasUnsavedEdits(true);
+      setStageMode("live");
       if (!selectedShotId && updatedEp.shots.length > 0) {
         setSelectedShotId(updatedEp.shots[0].id);
       }
@@ -179,6 +176,7 @@ export const App: React.FC = () => {
         ...project,
         episodes: project.episodes.map((ep) => (ep.id === updatedEp.id ? updatedEp : ep)),
       });
+      setHasUnsavedEdits(true);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "BGM upload failed");
     } finally {
@@ -200,16 +198,6 @@ export const App: React.FC = () => {
     const copy = [...activeEpisode.shots];
     [copy[index], copy[target]] = [copy[target], copy[index]];
     updateActiveEpisode({ shots: copy });
-  };
-
-  const handleDuplicateShot = (index: number) => {
-    if (!activeEpisode) return;
-    const src = activeEpisode.shots[index];
-    const clone: Shot = { ...src, id: `${src.id}_copy_${Date.now().toString(36)}` };
-    const copy = [...activeEpisode.shots];
-    copy.splice(index + 1, 0, clone);
-    updateActiveEpisode({ shots: copy });
-    setSelectedShotId(clone.id);
   };
 
   const handleDeleteShot = (shotId: string) => {
@@ -238,7 +226,6 @@ export const App: React.FC = () => {
     setUploadProgressText("Preparing high-quality episode...");
     setErrorBanner(null);
     try {
-      // Chunked upload batches (max 8 files or 20 MB per request) so 1-2 GB manhwa chapters upload cleanly
       const batches: File[][] = [];
       let currentBatch: File[] = [];
       let currentBytes = 0;
@@ -298,9 +285,9 @@ export const App: React.FC = () => {
   if (mode === "simple") {
     return (
       <div className="flex h-screen flex-col overflow-hidden bg-studio-canvas text-studio-ink">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b bg-studio-surface px-5">
+        <header className="flex h-12 shrink-0 items-center justify-between border-b bg-studio-surface px-4">
           <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-studio-vermilion text-white">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-studio-vermilion text-white">
               <Clapperboard className="h-4 w-4" />
             </div>
             <span className="font-display text-sm font-bold tracking-tight">
@@ -308,34 +295,33 @@ export const App: React.FC = () => {
             </span>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-1">
+          <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-0.5">
             <button
               type="button"
               onClick={() => setMode("simple")}
-              className="flex items-center gap-1.5 rounded-md bg-studio-elevated px-3 py-1 text-xs font-semibold text-studio-ink"
+              className="flex items-center gap-1 rounded-md bg-studio-elevated px-2.5 py-1 text-xs font-semibold text-studio-ink"
             >
               <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
               Simple
             </button>
             <button
               type="button"
-              onClick={() => setMode("studio")}
-              className="flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
+              onClick={() => {
+                setMode("studio");
+                setStageMode(activeEpisode.last_render_video_url ? "video" : "live");
+              }}
+              className="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              Tune &amp; Direct
+              Edit &amp; Tune
             </button>
           </div>
         </header>
 
         {errorBanner && (
-          <div className="flex items-center justify-between border-b border-studio-vermilion/40 bg-studio-vermilion/15 px-4 py-2 text-xs text-red-200">
+          <div className="flex items-center justify-between border-b border-studio-vermilion/40 bg-studio-vermilion/15 px-4 py-1.5 text-xs text-red-200">
             <span>{errorBanner}</span>
-            <button
-              type="button"
-              onClick={() => setErrorBanner(null)}
-              className="underline hover:text-white"
-            >
+            <button type="button" onClick={() => setErrorBanner(null)} className="underline">
               Dismiss
             </button>
           </div>
@@ -347,7 +333,10 @@ export const App: React.FC = () => {
           generating={quickGenerating}
           uploadProgressText={uploadProgressText}
           onQuickGenerate={handleQuickGenerate}
-          onOpenTuneMode={() => setMode("studio")}
+          onOpenTuneMode={() => {
+            setMode("studio");
+            setStageMode(activeEpisode.last_render_video_url ? "video" : "live");
+          }}
         />
       </div>
     );
@@ -355,76 +344,60 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-studio-canvas text-studio-ink">
-      {/* Top Studio Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between border-b bg-studio-surface px-4">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-studio-vermilion text-white">
-              <Clapperboard className="h-4 w-4" />
-            </div>
-            <span className="font-display text-sm font-bold tracking-tight">
-              AniForge Studio
-            </span>
-          </div>
-
+      {/* Compact Non-Overflowing Top Bar */}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-studio-surface px-3 py-2">
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => setMode("simple")}
-            className="flex items-center gap-1 rounded-md border bg-studio-canvas px-2.5 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
-            title="Switch back to Simple 1-click mode"
+            className="flex items-center gap-1 rounded-md border bg-studio-canvas px-2 py-1 text-xs font-medium text-studio-ink hover:bg-studio-elevated"
+            title="Back to Simple 1-click mode"
           >
             <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
             Simple
           </button>
 
-          <div className="h-5 w-px bg-studio-border" />
+          <select
+            value={activeEpisode.id}
+            onChange={(e) => {
+              const ep = project.episodes.find((x) => x.id === e.target.value);
+              if (ep) {
+                setActiveEpisodeId(ep.id);
+                setSelectedShotId(ep.shots[0]?.id ?? null);
+                setHasUnsavedEdits(false);
+                setStageMode(ep.last_render_video_url ? "video" : "live");
+              }
+            }}
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs font-medium text-studio-ink"
+          >
+            {project.episodes.map((ep) => (
+              <option key={ep.id} value={ep.id}>
+                Ep {ep.number}
+              </option>
+            ))}
+          </select>
 
-          {/* Episode Switcher (up to 12 episodes) */}
-          <div className="flex items-center gap-1.5">
-            <select
-              value={activeEpisode.id}
-              onChange={(e) => {
-                const ep = project.episodes.find((x) => x.id === e.target.value);
-                if (ep) {
-                  setActiveEpisodeId(ep.id);
-                  setSelectedShotId(ep.shots[0]?.id ?? null);
-                }
-              }}
-              className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs font-medium text-studio-ink"
-            >
-              {project.episodes.map((ep) => (
-                <option key={ep.id} value={ep.id}>
-                  Ep {ep.number}: {ep.title}
-                </option>
-              ))}
-            </select>
+          <button
+            type="button"
+            disabled={project.episodes.length >= 12}
+            onClick={handleAddEpisode}
+            title="New Episode"
+            className="rounded-md border bg-studio-elevated p-1 text-studio-ink hover:bg-studio-border disabled:opacity-35"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
 
-            <button
-              type="button"
-              disabled={project.episodes.length >= 12}
-              onClick={handleAddEpisode}
-              title="Add episode (up to 12)"
-              className="flex items-center gap-1 rounded-md border bg-studio-elevated px-2 py-1.5 text-xs text-studio-ink hover:bg-studio-border disabled:opacity-35"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Ep
-            </button>
-          </div>
-        </div>
-
-        {/* Center 2D Anime Style & Output Controls */}
-        <div className="flex items-center gap-2">
           <select
             value={activeEpisode.anime_style}
             onChange={(e) => updateActiveEpisode({ anime_style: e.target.value as AnimeStyle })}
-            className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
-            title="2D Anime Cel-Shading Style"
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
+            title="Anime Style"
           >
-            <option value="shonen_vibrant">2D Shonen Vibrant</option>
-            <option value="dark_seinen">2D Dark Seinen</option>
-            <option value="ghibli_warm">2D Ghibli Warm</option>
-            <option value="cyberpunk_neon">2D Cyberpunk Neon</option>
-            <option value="original">Original Manhwa</option>
+            <option value="shonen_vibrant">Shonen</option>
+            <option value="dark_seinen">Seinen</option>
+            <option value="ghibli_warm">Ghibli</option>
+            <option value="cyberpunk_neon">Neon</option>
+            <option value="original">Original</option>
           </select>
 
           <select
@@ -432,10 +405,10 @@ export const App: React.FC = () => {
             onChange={(e) =>
               updateActiveEpisode({ aspect_ratio: e.target.value as AspectRatio })
             }
-            className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
           >
-            <option value="16:9">16:9 YouTube</option>
-            <option value="9:16">9:16 Shorts</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
           </select>
 
           <select
@@ -443,10 +416,10 @@ export const App: React.FC = () => {
             onChange={(e) =>
               updateActiveEpisode({ resolution: e.target.value as ResolutionPreset })
             }
-            className="rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
           >
-            <option value="1080p">1080p HD</option>
-            <option value="4k">4K UHD</option>
+            <option value="1080p">1080p</option>
+            <option value="4k">4K</option>
           </select>
 
           <input
@@ -459,77 +432,76 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => bgmInputRef.current?.click()}
-            className="flex items-center gap-1.5 rounded-md border bg-studio-elevated px-2.5 py-1.5 text-xs text-studio-ink hover:bg-studio-border"
-            title={activeEpisode.bgm_filename ? `BGM: ${activeEpisode.bgm_filename}` : "Upload BGM"}
+            className="flex items-center gap-1 rounded-md border bg-studio-elevated px-2 py-1 text-xs text-studio-ink hover:bg-studio-border"
+            title="Upload custom BGM"
           >
             <Music className="h-3.5 w-3.5 text-studio-cobalt" />
-            {activeEpisode.bgm_filename ? "BGM Ready" : "Add BGM"}
+            BGM
           </button>
         </div>
 
-        {/* Right Render, Download & YouTube Deploy Actions */}
-        <div className="flex items-center gap-2">
-          <span className="flex items-center gap-1 text-[11px] text-studio-muted">
-            <Save className="h-3 w-3" />
-            {saving ? "Saving..." : "Saved"}
-          </span>
-
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             disabled={isRendering || activeEpisode.shots.length === 0}
             onClick={handleRender}
-            className="flex items-center gap-1.5 rounded-md bg-studio-cobalt px-3.5 py-1.5 text-xs font-semibold text-white hover:brightness-110 disabled:opacity-40"
+            className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition disabled:opacity-40 ${
+              hasUnsavedEdits
+                ? "bg-amber-500 text-black hover:brightness-110"
+                : "bg-studio-cobalt text-white hover:brightness-110"
+            }`}
           >
-            <Sparkles className="h-3.5 w-3.5" />
-            {isRendering ? `Rendering ${renderStatus?.progress ?? 0}%` : "Render Episode"}
+            <RefreshCw className={`h-3.5 w-3.5 ${isRendering ? "animate-spin" : ""}`} />
+            {isRendering
+              ? `${renderStatus?.progress ?? 0}%`
+              : hasUnsavedEdits
+                ? "Update Video"
+                : "Render"}
           </button>
 
           {(activeEpisode.last_render_video_url || renderStatus?.video_url) && !isRendering && (
             <a
               href={api.getDownloadUrl(activeEpisode.id)}
               download
-              title="Download high-quality MP4 (also saved locally in video_generated/)"
-              className="flex items-center gap-1.5 rounded-md border bg-studio-elevated px-3 py-1.5 text-xs font-semibold text-studio-ink hover:bg-studio-border"
+              className="flex items-center gap-1 rounded-md border bg-studio-elevated px-2.5 py-1 text-xs font-semibold text-studio-ink hover:bg-studio-border"
             >
               <Download className="h-3.5 w-3.5 text-emerald-400" />
-              Download Video
+              Download
             </a>
           )}
 
           <button
             type="button"
             onClick={() => setShowYouTubeModal(true)}
-            className="flex items-center gap-1.5 rounded-md bg-studio-vermilion px-3.5 py-1.5 text-xs font-semibold text-white hover:brightness-110"
+            className="flex items-center gap-1 rounded-md bg-studio-vermilion px-2.5 py-1 text-xs font-semibold text-white hover:brightness-110"
           >
-            <Youtube className="h-4 w-4" />
-            Deploy to YouTube
+            <Youtube className="h-3.5 w-3.5" />
+            YouTube
           </button>
         </div>
       </header>
 
       {errorBanner && (
-        <div className="flex items-center justify-between border-b border-studio-vermilion/40 bg-studio-vermilion/15 px-4 py-2 text-xs text-red-200">
+        <div className="flex items-center justify-between border-b border-studio-vermilion/40 bg-studio-vermilion/15 px-4 py-1.5 text-xs text-red-200">
           <span>{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner(null)}
-            className="underline hover:text-white"
-          >
+          <button type="button" onClick={() => setErrorBanner(null)} className="underline">
             Dismiss
           </button>
         </div>
       )}
 
-      {/* Main 3-Pane Studio Workspace */}
+      {/* Clean 3-Pane Studio Workspace (Full Height, Zero Redundant Footer) */}
       <main className="flex min-h-0 flex-1 overflow-hidden">
         <PanelBin
           shots={activeEpisode.shots}
           selectedShotId={selectedShotId}
           uploading={uploading}
-          onSelectShot={setSelectedShotId}
+          onSelectShot={(id) => {
+            setSelectedShotId(id);
+            setStageMode("live");
+          }}
           onUploadPanels={handleUploadPanels}
           onMoveShot={handleMoveShot}
-          onDuplicateShot={handleDuplicateShot}
           onDeleteShot={handleDeleteShot}
         />
 
@@ -537,105 +509,29 @@ export const App: React.FC = () => {
           episode={activeEpisode}
           selectedShot={selectedShot}
           selectedIndex={selectedShotIndex}
+          stageMode={stageMode}
+          renderVersion={renderVersion}
+          hasUnsavedEdits={hasUnsavedEdits}
+          renderStatus={renderStatus}
+          onChangeStageMode={setStageMode}
           onSelectShotIndex={(idx) => {
             const target = activeEpisode.shots[idx];
             if (target) setSelectedShotId(target.id);
           }}
+          onRender={handleRender}
         />
 
         <ShotInspector
-          episodeId={activeEpisode.id}
+          episode={activeEpisode}
           shot={selectedShot}
           voices={voices}
-          onChange={handleUpdateShot}
+          hasUnsavedEdits={hasUnsavedEdits}
+          isRendering={isRendering}
+          onChangeShot={handleUpdateShot}
+          onUpdateEpisode={updateActiveEpisode}
+          onRender={handleRender}
         />
       </main>
-
-      {/* Bottom Episode Storyboard Timeline & Render Status */}
-      <footer className="flex h-24 shrink-0 flex-col border-t bg-studio-surface px-4 py-2">
-        <div className="mb-1.5 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-4">
-            <span className="font-mono text-studio-ink">
-              Episode Runtime: {formatRuntime(totalRuntime)}
-            </span>
-            <label className="flex cursor-pointer items-center gap-1.5 text-studio-muted">
-              <input
-                type="checkbox"
-                checked={activeEpisode.burn_subtitles}
-                onChange={(e) => updateActiveEpisode({ burn_subtitles: e.target.checked })}
-                className="accent-studio-vermilion"
-              />
-              Burn subtitles
-            </label>
-            {activeEpisode.burn_subtitles && (
-              <select
-                value={activeEpisode.subtitle_style ?? "manga_ink"}
-                onChange={(e) =>
-                  updateActiveEpisode({ subtitle_style: e.target.value as SubtitleStyle })
-                }
-                title="Subtitle Style (No Background)"
-                className="rounded border bg-studio-canvas px-2 py-0.5 text-[11px] text-studio-ink"
-              >
-                <option value="manga_ink">Manga Style (No BG)</option>
-                <option value="anime_clean">Anime Clean (No BG)</option>
-                <option value="retro_gold">Retro Gold (No BG)</option>
-              </select>
-            )}
-          </div>
-
-          {renderStatus && (
-            <div className="flex items-center gap-3">
-              <span className="text-studio-muted">{renderStatus.stage}</span>
-              <div className="h-1.5 w-36 overflow-hidden rounded-full bg-studio-canvas">
-                <div
-                  className={`h-full transition-all ${
-                    renderStatus.status === "failed"
-                      ? "bg-studio-vermilion"
-                      : "bg-studio-cobalt"
-                  }`}
-                  style={{ width: `${renderStatus.progress}%` }}
-                />
-              </div>
-              <span className="font-mono text-[11px] text-studio-ink">
-                {renderStatus.progress}%
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto pb-1">
-          {activeEpisode.shots.map((shot, idx) => {
-            const active = shot.id === selectedShotId;
-            return (
-              <button
-                key={shot.id}
-                type="button"
-                onClick={() => setSelectedShotId(shot.id)}
-                style={{ width: `${Math.max(72, shot.duration_sec * 18)}px` }}
-                className={`relative flex h-11 shrink-0 items-center gap-2 overflow-hidden rounded border px-2 text-left transition ${
-                  active
-                    ? "border-studio-cobalt bg-studio-cobalt/20"
-                    : "border-studio-border bg-studio-canvas hover:border-studio-muted"
-                }`}
-              >
-                <img
-                  src={shot.image_url}
-                  alt=""
-                  className="h-7 w-7 shrink-0 rounded object-cover"
-                />
-                <div className="min-w-0">
-                  <div className="truncate font-mono text-[10px] text-studio-ink">
-                    #{idx + 1} · {shot.duration_sec.toFixed(1)}s
-                  </div>
-                  <div className="truncate text-[10px] text-studio-muted">
-                    {shot.chapter_marker || shot.camera_move}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </footer>
 
       {showYouTubeModal && (
         <YouTubeModal
