@@ -10,10 +10,13 @@ from pathlib import Path
 from typing import Optional
 
 from models import Shot, VoicePresetId
+from services.ocr_engine import strip_scene_headers_from_text
 from services.sound_fx import SceneMood
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 TTS_PYTHON = BACKEND_ROOT / ".tts_venv" / "bin" / "python"
+QWEN3_WORKER = Path(__file__).resolve().parent / "qwen3_worker.py"
+QWEN3_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_voicedesign_8bit"
 KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
@@ -176,6 +179,108 @@ _DRAMATIC_WORDS_RE = re.compile(
 )
 
 
+class _Qwen3Client:
+    """Thread-safe persistent Apple Silicon MLX client for Qwen3-TTS 1.7B VoiceDesign."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._disabled = False
+
+    def available(self) -> bool:
+        return (
+            not self._disabled
+            and TTS_PYTHON.exists()
+            and QWEN3_WORKER.exists()
+            and (QWEN3_MODEL_DIR / "model.safetensors").exists()
+        )
+
+    def _ensure_started(self) -> bool:
+        if not self.available():
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        try:
+            self._proc = subprocess.Popen(
+                [str(TTS_PYTHON), str(QWEN3_WORKER), str(QWEN3_MODEL_DIR)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            ready_line = self._proc.stdout.readline() if self._proc.stdout else ""
+            data = json.loads(ready_line) if ready_line.strip() else {}
+            if not data.get("ready"):
+                err = str(data.get("error", "")).lower()
+                if "metal" in err:
+                    self._disabled = True
+                self._proc = None
+                return False
+            return True
+        except Exception:
+            self._proc = None
+            return False
+
+    def synthesize(self, text: str, instruct: str, out_wav: Path, temperature: float = 0.85) -> bool:
+        with self._lock:
+            if not self._ensure_started() or not self._proc or not self._proc.stdin or not self._proc.stdout:
+                return False
+            payload = {
+                "text": text,
+                "instruct": instruct,
+                "language": "English",
+                "temperature": temperature,
+                "out_path": str(out_wav),
+            }
+            try:
+                self._proc.stdin.write(json.dumps(payload) + "\n")
+                self._proc.stdin.flush()
+                resp_line = self._proc.stdout.readline()
+                if not resp_line:
+                    self._proc = None
+                    return False
+                resp = json.loads(resp_line)
+                return bool(resp.get("ok")) and out_wav.exists() and out_wav.stat().st_size > 1024
+            except Exception:
+                self._proc = None
+                return False
+
+
+_QWEN3 = _Qwen3Client()
+
+
+def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -> str:
+    """Craft a cinematic English anime voice-acting direction for Qwen3-TTS VoiceDesign."""
+    if voice_preset == "monster" or mood == "monster":
+        return (
+            "A terrifying, monstrous, ultra-deep guttural demon beast growling slowly with a raspy, "
+            "gravelly, inhuman menacing voice from the dark abyss, heavy breathing and dark power."
+        )
+
+    mood_dir = {
+        "battle": "speaking with intense adrenaline, urgent energy, and fierce dramatic projection in the middle of battle",
+        "dramatic": "speaking slowly with tense cinematic weight, serious focus, and subtle dark atmosphere",
+        "emotional": "speaking softly with warm, heartfelt human emotion, gentle pauses, and natural breath",
+        "normal": "speaking naturally with realistic human conversational rhythm, subtle breath, and clear studio dubbing quality",
+    }.get(mood, "speaking naturally with realistic human cadence and clear studio quality")
+
+    base_map: dict[VoicePresetId, str] = {
+        "female": "A realistic young adult woman in her twenties with a warm, expressive, natural American English voice",
+        "female_lead": "A realistic young adult heroine with a clear, charismatic, emotionally expressive American English voice",
+        "male": "A realistic young adult man in his twenties with a grounded, natural, charismatic baritone American English voice",
+        "protagonist": "A realistic young adult male hero with an energetic, determined, natural American English voice",
+        "little_girl": "A realistic young girl around 9 years old with a bright, natural, genuine childlike voice",
+        "little_boy": "A realistic young boy around 10 years old with a lively, authentic, natural childlike boy voice",
+        "rival": "A commanding, cold, aristocratic deep-voiced male villain with menacing poise and rich resonance",
+        "mentor": "A deep, weathered, wise older male mentor with steady gravitas and warm rasp",
+        "sidekick": "A lively, cheerful teenager with bright natural energy and expressive tone",
+        "narrator": "A warm, cinematic natural human storyteller with calm documentary clarity",
+    }
+    base = base_map.get(voice_preset, base_map["male"])
+    return f"{base}, {mood_dir}."
+
+
 class _KokoroClient:
     """Thread-safe persistent subprocess client for local Kokoro-82M synthesis."""
 
@@ -285,8 +390,9 @@ def detect_scene_mood(
 
 def normalize_dialogue_for_speech(text: str) -> tuple[str, float]:
     """
-    Convert ALL-CAPS comic bubbles into natural sentence-cased English with
-    natural breathing pauses so neural TTS delivers human acting cadence.
+    Strip non-spoken Chapter/Scene headers, convert ALL-CAPS comic bubbles into
+    natural sentence-cased English with breathing pauses so neural TTS delivers
+    authentic human acting cadence.
     Returns (cleaned_text, speed_multiplier_delta).
     """
     raw = text.strip()
@@ -304,6 +410,10 @@ def normalize_dialogue_for_speech(text: str) -> tuple[str, float]:
             speed_delta = -0.07
         elif tag in ("epic", "dramatic", "monster"):
             speed_delta = -0.09
+
+    raw = strip_scene_headers_from_text(raw)
+    if not raw:
+        return "", 0.0
 
     cleaned = re.sub(r"\s+", " ", raw)
     cleaned = cleaned.replace("...", ", ... ")
@@ -568,11 +678,27 @@ async def synthesize_speech(
         mood_delta = -0.08
     final_speed = max(0.75, min(1.22, base_speed + mood_delta))
 
-    # Pick scene-appropriate Kokoro voice (e.g. intense battle delivery vs warm dialogue)
+    # 1. Primary: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
+    qwen_wav = output_path.with_suffix(".qwen3.wav")
+    if _QWEN3.available():
+        instruct = _build_voice_design_instruct(voice_preset, mood)
+        ok = await asyncio.to_thread(
+            _QWEN3.synthesize,
+            spoken_text,
+            instruct,
+            qwen_wav,
+            0.85 if mood in ("battle", "monster") else 0.78,
+        )
+        if ok:
+            _master_voice_clip(qwen_wav, output_path, voice_preset, mood)
+            qwen_wav.unlink(missing_ok=True)
+            if output_path.exists() and output_path.stat().st_size > 1024:
+                return output_path
+        qwen_wav.unlink(missing_ok=True)
+
+    # 2. Secondary: Local Kokoro-82M Neural Voice Acting (fast CPU fallback)
     kokoro_voice = cfg["kokoro_battle_voice"] if mood == "battle" else cfg["kokoro_voice"]
     raw_wav = output_path.with_suffix(".kokoro.wav")
-
-    # 1. Primary: Local Kokoro-82M Neural Voice Acting
     if _KOKORO.available():
         ok = await asyncio.to_thread(
             _KOKORO.synthesize,

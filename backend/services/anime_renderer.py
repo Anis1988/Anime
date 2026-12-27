@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from models import AnimeStyle, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
+from services.ocr_engine import strip_scene_headers_from_text
 from services.sound_fx import generate_scene_sfx
 from services.voice_engine import (
     build_subtitles,
@@ -265,13 +266,14 @@ def render_subtitle_overlay_png(
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Strip optional inline [emotion] cues before burning into video
+    # Strip optional inline [emotion] cues and Chapter/Scene headers before burning into video
     clean_dialogue = re.sub(
-        r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*",
+        r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic|monster)\]\s*",
         "",
         dialogue.strip(),
         flags=re.IGNORECASE,
     ).strip()
+    clean_dialogue = strip_scene_headers_from_text(clean_dialogue)
     if not clean_dialogue:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(str(out_path), format="PNG")
