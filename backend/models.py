@@ -32,6 +32,8 @@ ResolutionPreset = Literal["1080p", "4k"]
 
 SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
 
+VoiceEngine = Literal["local", "elevenlabs"]
+
 VoicePresetId = Literal[
     "female",
     "male",
@@ -72,6 +74,7 @@ class Episode(BaseModel):
     fps: Literal[24, 30] = 24
     burn_subtitles: bool = True
     subtitle_style: SubtitleStyle = "manga_ink"
+    voice_engine: VoiceEngine = "local"
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
     shots: list[Shot] = Field(default_factory=list)
@@ -114,3 +117,4 @@ class YouTubeDeployRequest(BaseModel):
 class VoicePreviewRequest(BaseModel):
     text: str
     voice_preset: VoicePresetId = "narrator"
+    voice_engine: VoiceEngine = "local"

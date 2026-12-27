@@ -17,6 +17,8 @@ video_generated/
 samples/
 backend/client_secrets.json
 backend/youtube_token.json
+.env
+backend/.env
 *.mp4
 *.mov
 *.wav

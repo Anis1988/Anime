@@ -23,6 +23,7 @@ import type {
   ResolutionPreset,
   SeriesProject,
   Shot,
+  VoiceEngine,
   VoiceOption,
 } from "./types";
 
@@ -32,6 +33,7 @@ export const App: React.FC = () => {
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [elevenlabsConfigured, setElevenlabsConfigured] = useState(false);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -50,6 +52,7 @@ export const App: React.FC = () => {
         setProject(proj);
         setVoices(health.voices);
         setOauthConfigured(health.youtube_oauth_configured);
+        setElevenlabsConfigured(Boolean(health.elevenlabs_configured));
         if (proj.episodes.length > 0) {
           const ep = proj.episodes[0];
           setActiveEpisodeId(ep.id);
@@ -295,26 +298,65 @@ export const App: React.FC = () => {
             </span>
           </div>
 
-          <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-0.5">
-            <button
-              type="button"
-              onClick={() => setMode("simple")}
-              className="flex items-center gap-1 rounded-md bg-studio-elevated px-2.5 py-1 text-xs font-semibold text-studio-ink"
+          <div className="flex items-center gap-2">
+            <div
+              className="flex items-center gap-0.5 rounded-lg border bg-studio-canvas p-0.5"
+              title={
+                elevenlabsConfigured
+                  ? "Choose local Qwen3-TTS (free) or ElevenLabs Cloud Studio"
+                  : "Add ELEVENLABS_API_KEY to backend/.env to enable ElevenLabs (auto-falls back to Qwen3)"
+              }
             >
-              <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
-              Simple
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode("studio");
-                setStageMode(activeEpisode.last_render_video_url ? "video" : "live");
-              }}
-              className="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              Edit &amp; Tune
-            </button>
+              <button
+                type="button"
+                onClick={() => updateActiveEpisode({ voice_engine: "local" })}
+                className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  (activeEpisode.voice_engine ?? "local") === "local"
+                    ? "bg-studio-elevated text-studio-ink"
+                    : "text-studio-muted hover:text-studio-ink"
+                }`}
+              >
+                Qwen3 Local
+              </button>
+              <button
+                type="button"
+                onClick={() => updateActiveEpisode({ voice_engine: "elevenlabs" })}
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  activeEpisode.voice_engine === "elevenlabs"
+                    ? "bg-studio-cobalt text-white"
+                    : "text-studio-muted hover:text-studio-ink"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    elevenlabsConfigured ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                ElevenLabs
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-0.5">
+              <button
+                type="button"
+                onClick={() => setMode("simple")}
+                className="flex items-center gap-1 rounded-md bg-studio-elevated px-2.5 py-1 text-xs font-semibold text-studio-ink"
+              >
+                <Wand2 className="h-3.5 w-3.5 text-studio-vermilion" />
+                Simple
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("studio");
+                  setStageMode(activeEpisode.last_render_video_url ? "video" : "live");
+                }}
+                className="flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium text-studio-muted hover:text-studio-ink"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Edit &amp; Tune
+              </button>
+            </div>
           </div>
         </header>
 
@@ -420,6 +462,24 @@ export const App: React.FC = () => {
           >
             <option value="1080p">1080p</option>
             <option value="4k">4K</option>
+          </select>
+
+          <select
+            value={activeEpisode.voice_engine ?? "local"}
+            onChange={(e) =>
+              updateActiveEpisode({ voice_engine: e.target.value as VoiceEngine })
+            }
+            title={
+              elevenlabsConfigured
+                ? "Voice Engine: Qwen3 Local (Free) or ElevenLabs Cloud"
+                : "Add ELEVENLABS_API_KEY in backend/.env to use ElevenLabs (falls back to Qwen3)"
+            }
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
+          >
+            <option value="local">Voice: Qwen3 Local</option>
+            <option value="elevenlabs">
+              {elevenlabsConfigured ? "Voice: ElevenLabs (Ready)" : "Voice: ElevenLabs (Add Key)"}
+            </option>
           </select>
 
           <input

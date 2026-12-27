@@ -2,18 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import subprocess
 import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from models import Shot, VoicePresetId
+from models import Shot, VoiceEngine, VoicePresetId
 from services.ocr_engine import strip_scene_headers_from_text
 from services.sound_fx import SceneMood
 
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = BACKEND_ROOT.parent
 TTS_PYTHON = BACKEND_ROOT / ".tts_venv" / "bin" / "python"
 QWEN3_WORKER = Path(__file__).resolve().parent / "qwen3_worker.py"
 QWEN3_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_voicedesign_8bit"
@@ -656,6 +660,102 @@ def probe_audio_duration(audio_path: Path) -> float:
         return 2.0
 
 
+# Curated ElevenLabs premade Voice IDs per character archetype (override via backend/.env)
+ELEVENLABS_VOICE_MAP: dict[VoicePresetId, str] = {
+    "male": "pNInz6obpgDQGcFmaJgB",        # Adam (deep masculine baritone)
+    "protagonist": "TxGEqnHWrfWFTfGW9XjX", # Josh (deep resonant shonen hero)
+    "mentor": "VR6AewLTigWG4xSOukaG",      # Arnold (gruff veteran elder)
+    "rival": "onwK4e9ZLuTAKqWW03F9",       # Daniel (commanding aristocratic villain)
+    "monster": "VR6AewLTigWG4xSOukaG",     # Arnold -> dual-layer demonic monster FX
+    "narrator": "pNInz6obpgDQGcFmaJgB",    # Adam (deep cinematic storyteller)
+    "female": "EXAVITQu4vr4xnSDxMaL",      # Bella / Sarah (natural expressive woman)
+    "female_lead": "21m00Tcm4TlvDq8ikWAM", # Rachel (expressive anime heroine)
+    "little_girl": "jBpfuIE2acCO8z3wKNLl", # Gigi (bright childlike)
+    "little_boy": "TX3LPaxmHKxFdv7VOQHJ",  # Liam (youthful boy)
+    "sidekick": "AZnzlk1XvdvUeBnXmlld",    # Domi (lively energetic youth)
+}
+
+
+def _read_env_value(key: str) -> str:
+    """Read a config key from os.environ or backend/.env (or project-root .env) live."""
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    for env_file in (BACKEND_ROOT / ".env", PROJECT_ROOT / ".env"):
+        if not env_file.exists():
+            continue
+        try:
+            for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == key:
+                    cleaned = v.strip().strip('"').strip("'")
+                    if cleaned:
+                        return cleaned
+        except OSError:
+            continue
+    return ""
+
+
+def is_elevenlabs_configured() -> bool:
+    return bool(_read_env_value("ELEVENLABS_API_KEY"))
+
+
+def _try_elevenlabs_tts_sync(
+    text: str,
+    voice_preset: VoicePresetId,
+    mood: SceneMood,
+    raw_out: Path,
+) -> bool:
+    api_key = _read_env_value("ELEVENLABS_API_KEY")
+    if not api_key:
+        return False
+
+    override_key = f"ELEVENLABS_VOICE_{voice_preset.upper()}"
+    voice_id = _read_env_value(override_key) or ELEVENLABS_VOICE_MAP.get(
+        voice_preset, ELEVENLABS_VOICE_MAP["male"]
+    )
+    model_id = _read_env_value("ELEVENLABS_MODEL_ID") or "eleven_multilingual_v2"
+
+    settings_by_mood: dict[str, dict[str, float | bool]] = {
+        "battle": {"stability": 0.32, "similarity_boost": 0.80, "style": 0.65, "use_speaker_boost": True},
+        "dramatic": {"stability": 0.45, "similarity_boost": 0.82, "style": 0.45, "use_speaker_boost": True},
+        "emotional": {"stability": 0.38, "similarity_boost": 0.80, "style": 0.50, "use_speaker_boost": True},
+        "monster": {"stability": 0.30, "similarity_boost": 0.75, "style": 0.70, "use_speaker_boost": True},
+        "normal": {"stability": 0.48, "similarity_boost": 0.80, "style": 0.35, "use_speaker_boost": True},
+    }
+    payload = json.dumps(
+        {
+            "text": text,
+            "model_id": model_id,
+            "voice_settings": settings_by_mood.get(mood, settings_by_mood["normal"]),
+        }
+    ).encode("utf-8")
+
+    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128"
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "audio/mpeg",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            audio_bytes = resp.read()
+            if len(audio_bytes) > 1024:
+                raw_out.write_bytes(audio_bytes)
+                return True
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raw_out.unlink(missing_ok=True)
+    return False
+
+
 async def _try_edge_tts(text: str, voice: str, rate_str: str, raw_out: Path) -> bool:
     import edge_tts
 
@@ -682,12 +782,14 @@ async def synthesize_speech(
     output_path: Path,
     vfx: str = "none",
     camera_move: str = "push_in",
+    voice_engine: VoiceEngine = "local",
 ) -> Optional[Path]:
     """
     Synthesize genuinely natural, scene-aware human & monster anime dialogue:
-    1. Primary: Local Kokoro-82M ONNX neural actor voices (with scene-aware
-       voice casting, acting speed, and FFmpeg dubbing-booth / monster FX).
-    2. Fallback: Verified Edge-TTS neural voices -> studio mastering.
+    0. Optional Cloud Studio: ElevenLabs API (when voice_engine='elevenlabs' & key set).
+    1. Primary Local: Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU.
+    2. Secondary Local: Kokoro-82M ONNX neural actor voices.
+    3. Fallback: Verified Edge-TTS neural voices -> studio mastering.
     """
     spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
@@ -711,6 +813,23 @@ async def synthesize_speech(
     elif mood == "monster":
         mood_delta = -0.08
     final_speed = max(0.75, min(1.22, base_speed + mood_delta))
+
+    # 0. Optional Cloud Studio: ElevenLabs (auto-falls back to Qwen3 if key missing/error)
+    if voice_engine == "elevenlabs" and is_elevenlabs_configured():
+        el_mp3 = output_path.with_suffix(".elevenlabs.mp3")
+        ok = await asyncio.to_thread(
+            _try_elevenlabs_tts_sync,
+            spoken_text,
+            voice_preset,
+            mood,
+            el_mp3,
+        )
+        if ok:
+            _master_voice_clip(el_mp3, output_path, voice_preset, mood)
+            el_mp3.unlink(missing_ok=True)
+            if output_path.exists() and output_path.stat().st_size > 1024:
+                return output_path
+        el_mp3.unlink(missing_ok=True)
 
     # 1. Primary: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
     qwen_wav = output_path.with_suffix(".qwen3.wav")
@@ -834,7 +953,15 @@ def synthesize_sync(
     output_path: Path,
     vfx: str = "none",
     camera_move: str = "push_in",
+    voice_engine: VoiceEngine = "local",
 ) -> Optional[Path]:
     return asyncio.run(
-        synthesize_speech(text, voice_preset, output_path, vfx=vfx, camera_move=camera_move)
+        synthesize_speech(
+            text,
+            voice_preset,
+            output_path,
+            vfx=vfx,
+            camera_move=camera_move,
+            voice_engine=voice_engine,
+        )
     )

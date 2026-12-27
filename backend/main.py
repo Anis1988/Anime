@@ -23,7 +23,12 @@ from models import (
 from services.anime_renderer import render_episode
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
-from services.voice_engine import VOICE_MAP, infer_character_voice, synthesize_speech
+from services.voice_engine import (
+    VOICE_MAP,
+    infer_character_voice,
+    is_elevenlabs_configured,
+    synthesize_speech,
+)
 from services.youtube_service import (
     export_youtube_bundle,
     generate_youtube_thumbnail,
@@ -114,6 +119,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "video_output_dir": str(RENDERS_DIR),
         "youtube_oauth_configured": (BACKEND_ROOT / "client_secrets.json").exists(),
+        "elevenlabs_configured": is_elevenlabs_configured(),
         "voices": [
             {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
             for k, v in VOICE_MAP.items()
@@ -300,7 +306,12 @@ async def preview_voice(req: VoicePreviewRequest) -> FileResponse:
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Dialogue text is required.")
     out_path = PREVIEWS_DIR / f"preview_{uuid.uuid4().hex[:10]}.mp3"
-    result = await synthesize_speech(req.text, req.voice_preset, out_path)
+    result = await synthesize_speech(
+        req.text,
+        req.voice_preset,
+        out_path,
+        voice_engine=req.voice_engine,
+    )
     if not result or not result.exists():
         raise HTTPException(status_code=500, detail="Voice synthesis failed.")
     return FileResponse(path=str(result), media_type="audio/mpeg", filename=result.name)

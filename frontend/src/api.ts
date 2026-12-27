@@ -1,4 +1,4 @@
-import type { Episode, HealthInfo, RenderStatus, SeriesProject, VoicePresetId } from "./types";
+import type { Episode, HealthInfo, RenderStatus, SeriesProject, VoiceEngine, VoicePresetId } from "./types";
 
 async function checkJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -87,11 +87,15 @@ export const api = {
     );
   },
 
-  async previewVoice(text: string, voicePreset: VoicePresetId): Promise<Blob> {
+  async previewVoice(
+    text: string,
+    voicePreset: VoicePresetId,
+    voiceEngine: VoiceEngine = "local"
+  ): Promise<Blob> {
     const res = await fetch("/api/voice/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice_preset: voicePreset }),
+      body: JSON.stringify({ text, voice_preset: voicePreset, voice_engine: voiceEngine }),
     });
     if (!res.ok) throw new Error("Could not synthesize preview voice.");
     return res.blob();

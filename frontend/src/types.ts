@@ -25,6 +25,8 @@ export type ResolutionPreset = "1080p" | "4k";
 
 export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
 
+export type VoiceEngine = "local" | "elevenlabs";
+
 export type VoicePresetId =
   | "female"
   | "male"
@@ -63,6 +65,7 @@ export interface Episode {
   fps: 24 | 30;
   burn_subtitles: boolean;
   subtitle_style?: SubtitleStyle;
+  voice_engine?: VoiceEngine;
   bgm_filename: string | null;
   bgm_volume: number;
   shots: Shot[];
@@ -99,5 +102,6 @@ export interface VoiceOption {
 export interface HealthInfo {
   status: string;
   youtube_oauth_configured: boolean;
+  elevenlabs_configured?: boolean;
   voices: VoiceOption[];
 }

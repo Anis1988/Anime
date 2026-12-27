@@ -450,6 +450,7 @@ def render_episode(
                 voice_out,
                 vfx=shot.vfx,
                 camera_move=shot.camera_move,
+                voice_engine=episode.voice_engine,
             )
 
         sfx_path = generate_scene_sfx(scene_mood, work_dir / f"sfx_{idx:04d}.wav")

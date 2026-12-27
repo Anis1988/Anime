@@ -78,7 +78,11 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     if (!shot.dialogue.trim()) return;
     setPreviewing(true);
     try {
-      const blob = await api.previewVoice(shot.dialogue, shot.voice_preset);
+      const blob = await api.previewVoice(
+        shot.dialogue,
+        shot.voice_preset,
+        episode.voice_engine ?? "local"
+      );
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       audio.onended = () => URL.revokeObjectURL(url);
