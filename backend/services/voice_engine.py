@@ -117,12 +117,12 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
     "mentor": {
         "kokoro_voice": "am_onyx",
         "kokoro_battle_voice": "am_onyx",
-        "kokoro_speed": "0.90",
+        "kokoro_speed": "0.88",
         "edge_voice": "en-US-ChristopherNeural",
         "fallback_voice": "en-GB-RyanNeural",
         "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.92",
-        "label": "Mentor / Elder (Deep)",
+        "mac_pitch_factor": "0.90",
+        "label": "Old Man / Elder / Mentor (Deep)",
     },
     "sidekick": {
         "kokoro_voice": "af_nova",
@@ -140,12 +140,16 @@ _MONSTER_RE = re.compile(
     r"\b(monster|beast|demon|dragon|leviathan|goblin|orc|titan|kaiju|creature|shadow\s+beast|fiend|golem|hydra|roar|growl|devour|flesh)\b",
     re.IGNORECASE,
 )
+_ELDER_RE = re.compile(
+    r"\b(old\s+man|elder|grandfather|grandpa|sage|veteran|archmage|wise\s+man|old\s+warrior|mentor|commander|general|old\s+bones|my\s+boy|young\s+one|foolish\s+child|in\s+my\s+youth|years\s+of\s+war)\b",
+    re.IGNORECASE,
+)
 _LITTLE_GIRL_RE = re.compile(
-    r"\b(little\s+girl|young\s+girl|baby\s+girl|daughter|little\s+sister|schoolgirl|mommy|daddy|pepper|mina)\b",
+    r"\b(little\s+girl|young\s+girl|baby\s+girl|daughter|little\s+sister|schoolgirl|pepper|mina)\b",
     re.IGNORECASE,
 )
 _LITTLE_BOY_RE = re.compile(
-    r"\b(little\s+boy|young\s+boy|baby\s+boy|son|little\s+brother|schoolboy|kiddo|kaito|boy|young\s+person)\b",
+    r"\b(little\s+boy|young\s+boy|baby\s+boy|son|little\s+brother|schoolboy|kiddo|kaito)\b",
     re.IGNORECASE,
 )
 _RIVAL_RE = re.compile(
@@ -153,11 +157,11 @@ _RIVAL_RE = re.compile(
     re.IGNORECASE,
 )
 _FEMALE_RE = re.compile(
-    r"\b(female|woman|girl|lady|queen|princess|witch|sister|mother|mom|mama|miss|mrs|ms|madam|goddess|heroine|she|her|herself|sora|emma|hana|yuki|sakura|soyeon|jiyeon|alice|anna|emily|sarah|lisa|chloe|luna)\b",
+    r"\b(female|woman|girl|lady|queen|princess|witch|sister|mother|mom|mama|miss|mrs|ms|madam|goddess|heroine|sora|emma|hana|yuki|sakura|soyeon|jiyeon|alice|anna|emily|sarah|lisa|chloe|luna|elara|lyra|aria)\b",
     re.IGNORECASE,
 )
 _MALE_RE = re.compile(
-    r"\b(male|man|guy|gentleman|king|prince|brother|father|dad|papa|sir|lord|master|mr|hero|warrior|he|him|himself|jin|sung|kenji|ren|haru|minho|taehyung|alex|john|david|marcus|leo|kai)\b",
+    r"\b(male|man|guy|gentleman|king|prince|brother|father|dad|papa|sir|lord|master|mr|hero|warrior|jin|sung|kenji|ren|haru|minho|taehyung|alex|john|david|marcus|leo|kai|cassian|kael|darius|garrick|thorne)\b",
     re.IGNORECASE,
 )
 
@@ -273,7 +277,7 @@ def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -
         "little_girl": "A realistic young girl around 9 years old with a bright, natural, genuine childlike voice",
         "little_boy": "A realistic young boy around 10 years old with a lively, authentic, natural childlike boy voice",
         "rival": "A commanding, cold, aristocratic deep-voiced male villain with menacing poise and rich resonance",
-        "mentor": "A deep, weathered, wise older male mentor with steady gravitas and warm rasp",
+        "mentor": "A realistic gruff, weathered old man in his sixties with a deep, gravelly, wise veteran baritone voice and natural rasp",
         "sidekick": "A lively, cheerful teenager with bright natural energy and expressive tone",
         "narrator": "A warm, cinematic natural human storyteller with calm documentary clarity",
     }
@@ -566,18 +570,20 @@ def infer_character_voice(
     filename_hint: str = "",
 ) -> VoicePresetId:
     """
-    Automatically pick an appropriate female, male, little_girl, little_boy,
-    monster, or rival voice based on speaker name, filename, or dialogue cues.
+    Automatically pick an appropriate voice preset based on speaker name, filename,
+    or unambiguous dialogue cues (never mis-gendering a speaker because they say 'she/her').
     """
     clean_hint = re.sub(r"[_\-\.]+", " ", filename_hint)
     combined = f"{speaker_name} {clean_hint} {dialogue}".strip()
     if not combined:
-        return "narrator"
+        return "male"
 
     primary = f"{speaker_name} {clean_hint}".strip()
     if primary:
         if _MONSTER_RE.search(primary):
             return "monster"
+        if _ELDER_RE.search(primary):
+            return "mentor"
         if _RIVAL_RE.search(primary):
             return "rival"
         if _LITTLE_GIRL_RE.search(primary):
@@ -589,18 +595,15 @@ def infer_character_voice(
         if _MALE_RE.search(primary):
             return "male"
 
+    # From dialogue alone, only infer clear non-gender-ambiguous archetypes
     if _MONSTER_RE.search(dialogue):
         return "monster"
-    if _LITTLE_GIRL_RE.search(dialogue):
-        return "little_girl"
-    if _LITTLE_BOY_RE.search(dialogue):
-        return "little_boy"
-    if _FEMALE_RE.search(dialogue):
-        return "female"
-    if _MALE_RE.search(dialogue):
-        return "male"
+    if _ELDER_RE.search(dialogue):
+        return "mentor"
+    if _RIVAL_RE.search(dialogue):
+        return "rival"
 
-    return "narrator"
+    return "male"
 
 
 def probe_audio_duration(audio_path: Path) -> float:
