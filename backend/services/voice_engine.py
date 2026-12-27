@@ -35,14 +35,14 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
         "label": "Female (Natural Human Woman)",
     },
     "male": {
-        "kokoro_voice": "am_michael",
-        "kokoro_battle_voice": "am_fenrir",
-        "kokoro_speed": "0.98",
-        "edge_voice": "en-US-BrianMultilingualNeural",
-        "fallback_voice": "en-US-SteffanNeural",
+        "kokoro_voice": "am_fenrir",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.95",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-US-BrianMultilingualNeural",
         "mac_voice": "Daniel",
-        "mac_pitch_factor": "1.0",
-        "label": "Male (Natural Human Man)",
+        "mac_pitch_factor": "0.95",
+        "label": "Male (Deep Manga Hero)",
     },
     "little_girl": {
         "kokoro_voice": "af_sky",
@@ -75,24 +75,24 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
         "label": "Monster / Demon / Beast",
     },
     "narrator": {
-        "kokoro_voice": "bm_fable",
-        "kokoro_battle_voice": "bm_fable",
-        "kokoro_speed": "0.94",
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.92",
         "edge_voice": "en-US-ChristopherNeural",
         "fallback_voice": "en-US-BrianMultilingualNeural",
         "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.96",
-        "label": "Narrator (Cinematic Storyteller)",
+        "mac_pitch_factor": "0.94",
+        "label": "Narrator (Deep Epic Storyteller)",
     },
     "protagonist": {
         "kokoro_voice": "am_fenrir",
-        "kokoro_battle_voice": "am_fenrir",
-        "kokoro_speed": "1.02",
-        "edge_voice": "en-US-SteffanNeural",
-        "fallback_voice": "en-US-BrianMultilingualNeural",
-        "mac_voice": "Alex",
-        "mac_pitch_factor": "1.0",
-        "label": "Protagonist (Shonen Hero)",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.98",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-US-SteffanNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.95",
+        "label": "Protagonist (Shonen Anime Hero)",
     },
     "female_lead": {
         "kokoro_voice": "af_bella",
@@ -263,23 +263,23 @@ def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -
         )
 
     mood_dir = {
-        "battle": "speaking with intense adrenaline, urgent energy, and fierce dramatic projection in the middle of battle",
-        "dramatic": "speaking slowly with tense cinematic weight, serious focus, and subtle dark atmosphere",
-        "emotional": "speaking softly with warm, heartfelt human emotion, gentle pauses, and natural breath",
-        "normal": "speaking naturally with realistic human conversational rhythm, subtle breath, and clear studio dubbing quality",
-    }.get(mood, "speaking naturally with realistic human cadence and clear studio quality")
+        "battle": "delivering lines with fierce battle-hardened intensity, bold heroic projection, and gritty shonen anime dub power",
+        "dramatic": "speaking with low, commanding dramatic weight, steel-nerved composure, and tense anime standoff energy",
+        "emotional": "speaking with deep, restrained sincerity, warm resonant tone, and natural human emotion",
+        "normal": "speaking with strong, confident, natural anime dubbing cadence, rich chest projection, and crisp studio clarity",
+    }.get(mood, "speaking with strong, natural anime dubbing cadence and clear studio quality")
 
     base_map: dict[VoicePresetId, str] = {
-        "female": "A realistic young adult woman in her twenties with a warm, expressive, natural American English voice",
-        "female_lead": "A realistic young adult heroine with a clear, charismatic, emotionally expressive American English voice",
-        "male": "A realistic young adult man in his twenties with a grounded, natural, charismatic baritone American English voice",
-        "protagonist": "A realistic young adult male hero with an energetic, determined, natural American English voice",
+        "female": "A realistic young adult woman in her twenties with a warm, expressive, natural American English anime dub voice",
+        "female_lead": "A realistic young adult anime heroine with a clear, charismatic, emotionally expressive American English voice",
+        "male": "A bold, deeply masculine anime hero man in his late twenties with a rich, low baritone voice, strong chest resonance, slight rugged grit, and commanding English anime dub charisma",
+        "protagonist": "A fierce, deeply masculine shonen manga hero with a powerful, resonant low-baritone chest voice, heroic grit, sharp confidence, and iconic English anime dub lead intensity",
         "little_girl": "A realistic young girl around 9 years old with a bright, natural, genuine childlike voice",
         "little_boy": "A realistic young boy around 10 years old with a lively, authentic, natural childlike boy voice",
-        "rival": "A commanding, cold, aristocratic deep-voiced male villain with menacing poise and rich resonance",
-        "mentor": "A realistic gruff, weathered old man in his sixties with a deep, gravelly, wise veteran baritone voice and natural rasp",
+        "rival": "A cold, deeply masculine dark anime antagonist with a low, resonant bass-baritone voice, razor-sharp composure, and menacing aristocratic power",
+        "mentor": "A rugged, deeply masculine weathered veteran warrior in his sixties with a booming bass-baritone voice, heavy gravelly rasp, and commanding elder anime mentor authority",
         "sidekick": "A lively, cheerful teenager with bright natural energy and expressive tone",
-        "narrator": "A warm, cinematic natural human storyteller with calm documentary clarity",
+        "narrator": "A deep, resonant masculine cinematic anime narrator with a rich low-baritone voice and epic dark-fantasy storytelling gravity",
     }
     base = base_map.get(voice_preset, base_map["male"])
     return f"{base}, {mood_dir}."
@@ -506,6 +506,37 @@ def _master_voice_clip(
             "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
             "aecho=0.9:0.85:32:0.12,"
             "acompressor=threshold=-20dB:ratio=2.5:attack=14:release=120:makeup=2.2,"
+            "alimiter=limit=0.95"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_audio),
+            "-af",
+            af,
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(mastered_out),
+        ]
+    elif voice_preset in ("male", "protagonist", "mentor", "narrator"):
+        # Deep masculine manga/anime hero dubbing-booth mastering (rich chest weight + heroic punch)
+        presence_gain = 2.8 if mood == "battle" else 2.2
+        chest_gain = 3.8 if voice_preset == "mentor" else 3.2
+        af = (
+            "highpass=f=65,"
+            f"equalizer=f=135:t=q:w=1.1:g={chest_gain:.1f},"
+            "equalizer=f=280:t=q:w=1.2:g=1.2,"
+            f"equalizer=f=2900:t=q:w=1.3:g={presence_gain:.1f},"
+            "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
+            "aecho=0.92:0.88:18:0.06,"
+            "acompressor=threshold=-19dB:ratio=2.6:attack=12:release=110:makeup=2.4,"
             "alimiter=limit=0.95"
         )
         cmd = [
