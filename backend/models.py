@@ -37,6 +37,7 @@ VoicePresetId = Literal[
     "male",
     "little_girl",
     "little_boy",
+    "monster",
     "narrator",
     "protagonist",
     "female_lead",

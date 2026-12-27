@@ -1,115 +1,148 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
 from models import Shot, VoicePresetId
+from services.sound_fx import SceneMood
 
-# Verified ultra-natural Neural / Multilingual voices (zero artificial pitch warping
-# that causes metallic/robotic phase artifacts; paired with verified neural fallbacks).
+BACKEND_ROOT = Path(__file__).resolve().parent.parent
+TTS_PYTHON = BACKEND_ROOT / ".tts_venv" / "bin" / "python"
+KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
+KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
+KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
+
+# Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
+# paired with scene-aware alternate voices + Edge-TTS fallback.
 VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
     "female": {
+        "kokoro_voice": "af_heart",
+        "kokoro_battle_voice": "af_bella",
+        "kokoro_speed": "0.98",
         "edge_voice": "en-US-AvaMultilingualNeural",
         "fallback_voice": "en-US-EmmaMultilingualNeural",
-        "base_rate": "0",
-        "pitch": "+0Hz",
         "mac_voice": "Samantha",
         "mac_pitch_factor": "1.0",
-        "label": "Female (Natural Expressive Woman)",
+        "label": "Female (Natural Human Woman)",
     },
     "male": {
+        "kokoro_voice": "am_michael",
+        "kokoro_battle_voice": "am_fenrir",
+        "kokoro_speed": "0.98",
         "edge_voice": "en-US-BrianMultilingualNeural",
         "fallback_voice": "en-US-SteffanNeural",
-        "base_rate": "0",
-        "pitch": "+0Hz",
         "mac_voice": "Daniel",
         "mac_pitch_factor": "1.0",
-        "label": "Male (Natural Expressive Man)",
+        "label": "Male (Natural Human Man)",
     },
     "little_girl": {
+        "kokoro_voice": "af_sky",
+        "kokoro_battle_voice": "af_nova",
+        "kokoro_speed": "1.04",
         "edge_voice": "en-US-AnaNeural",
         "fallback_voice": "en-GB-MaisieNeural",
-        "base_rate": "2",
-        "pitch": "+0Hz",
         "mac_voice": "Samantha",
         "mac_pitch_factor": "1.18",
-        "label": "Little Girl (Natural Child Female)",
+        "label": "Young Girl / Child Female",
     },
     "little_boy": {
+        "kokoro_voice": "am_puck",
+        "kokoro_battle_voice": "am_puck",
+        "kokoro_speed": "1.05",
         "edge_voice": "en-GB-MaisieNeural",
         "fallback_voice": "en-US-AnaNeural",
-        "base_rate": "2",
-        "pitch": "-2Hz",
         "mac_voice": "Junior",
         "mac_pitch_factor": "1.10",
-        "label": "Little Boy (Natural Child Male)",
+        "label": "Young Boy / Child Male",
     },
-    "narrator": {
-        "edge_voice": "en-US-ChristopherNeural",
-        "fallback_voice": "en-US-BrianMultilingualNeural",
-        "base_rate": "-5",
-        "pitch": "+0Hz",
-        "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.96",
-        "label": "Narrator (Warm & Cinematic)",
-    },
-    "protagonist": {
-        "edge_voice": "en-US-SteffanNeural",
-        "fallback_voice": "en-US-BrianMultilingualNeural",
-        "base_rate": "2",
-        "pitch": "+0Hz",
-        "mac_voice": "Alex",
-        "mac_pitch_factor": "1.0",
-        "label": "Protagonist (Energetic Male)",
-    },
-    "female_lead": {
-        "edge_voice": "en-US-EmmaMultilingualNeural",
-        "fallback_voice": "en-US-AvaMultilingualNeural",
-        "base_rate": "0",
-        "pitch": "+0Hz",
-        "mac_voice": "Samantha",
-        "mac_pitch_factor": "1.0",
-        "label": "Female Lead (Warm & Expressive)",
-    },
-    "rival": {
+    "monster": {
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.84",
         "edge_voice": "en-GB-RyanNeural",
         "fallback_voice": "en-US-ChristopherNeural",
-        "base_rate": "-4",
-        "pitch": "-2Hz",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.68",
+        "label": "Monster / Demon / Beast",
+    },
+    "narrator": {
+        "kokoro_voice": "bm_fable",
+        "kokoro_battle_voice": "bm_fable",
+        "kokoro_speed": "0.94",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-US-BrianMultilingualNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.96",
+        "label": "Narrator (Cinematic Storyteller)",
+    },
+    "protagonist": {
+        "kokoro_voice": "am_fenrir",
+        "kokoro_battle_voice": "am_fenrir",
+        "kokoro_speed": "1.02",
+        "edge_voice": "en-US-SteffanNeural",
+        "fallback_voice": "en-US-BrianMultilingualNeural",
+        "mac_voice": "Alex",
+        "mac_pitch_factor": "1.0",
+        "label": "Protagonist (Shonen Hero)",
+    },
+    "female_lead": {
+        "kokoro_voice": "af_bella",
+        "kokoro_battle_voice": "af_bella",
+        "kokoro_speed": "1.00",
+        "edge_voice": "en-US-EmmaMultilingualNeural",
+        "fallback_voice": "en-US-AvaMultilingualNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "1.0",
+        "label": "Female Lead (Expressive Heroine)",
+    },
+    "rival": {
+        "kokoro_voice": "bm_george",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.92",
+        "edge_voice": "en-GB-RyanNeural",
+        "fallback_voice": "en-US-ChristopherNeural",
         "mac_voice": "Oliver",
         "mac_pitch_factor": "0.94",
-        "label": "Rival / Antagonist (Deep & Intense)",
+        "label": "Villain / Dark Overlord",
     },
     "mentor": {
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.90",
         "edge_voice": "en-US-ChristopherNeural",
         "fallback_voice": "en-GB-RyanNeural",
-        "base_rate": "-7",
-        "pitch": "-2Hz",
         "mac_voice": "Daniel",
         "mac_pitch_factor": "0.92",
-        "label": "Mentor / Elder (Authoritative)",
+        "label": "Mentor / Elder (Deep)",
     },
     "sidekick": {
+        "kokoro_voice": "af_nova",
+        "kokoro_battle_voice": "af_nova",
+        "kokoro_speed": "1.05",
         "edge_voice": "en-US-AriaNeural",
         "fallback_voice": "en-US-JennyNeural",
-        "base_rate": "4",
-        "pitch": "+0Hz",
         "mac_voice": "Samantha",
         "mac_pitch_factor": "1.04",
-        "label": "Comic Relief / Sidekick (Bright)",
+        "label": "Sidekick / Energetic Youth",
     },
 }
 
+_MONSTER_RE = re.compile(
+    r"\b(monster|beast|demon|dragon|leviathan|goblin|orc|titan|kaiju|creature|shadow\s+beast|fiend|golem|hydra|roar|growl|devour|flesh)\b",
+    re.IGNORECASE,
+)
 _LITTLE_GIRL_RE = re.compile(
     r"\b(little\s+girl|young\s+girl|baby\s+girl|daughter|little\s+sister|schoolgirl|mommy|daddy|pepper|mina)\b",
     re.IGNORECASE,
 )
 _LITTLE_BOY_RE = re.compile(
-    r"\b(little\s+boy|young\s+boy|baby\s+boy|son|little\s+brother|schoolboy|kiddo|kaito|boy)\b",
+    r"\b(little\s+boy|young\s+boy|baby\s+boy|son|little\s+brother|schoolboy|kiddo|kaito|boy|young\s+person)\b",
     re.IGNORECASE,
 )
 _RIVAL_RE = re.compile(
@@ -125,125 +158,291 @@ _MALE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Optional manual emotion tags users can type in dialogue (stripped before speaking)
 _EMOTION_TAG_RE = re.compile(
-    r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*",
+    r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic|monster)\]\s*",
     re.IGNORECASE,
 )
-_URGENT_WORDS_RE = re.compile(
-    r"\b(look out|watch out|run|please|impossible|hold on|strike|bind|sever|now|hurry|stop|wait|eclipse fang|dawnbreak|crimson seal)\b",
+_BATTLE_WORDS_RE = re.compile(
+    r"\b(look out|watch out|run|impossible|hold on|strike|bind|sever|now|hurry|stop|eclipse fang|dawnbreak|crimson seal|tidal cleave|attack|die|destroy)\b",
     re.IGNORECASE,
 )
-_CALM_WORDS_RE = re.compile(
-    r"\b(ten years ago|it is over|finally|forever|remember|quiet|whisper|stay close|dawn belongs|silence)\b",
+_EMOTIONAL_WORDS_RE = re.compile(
+    r"\b(thank you|it is over|we did it|going home|please|sorry|forgive|never turn red|heart for it|dawn belongs|finally ended)\b",
+    re.IGNORECASE,
+)
+_DRAMATIC_WORDS_RE = re.compile(
+    r"\b(ten years ago|stay close|silence|throne|abyss|darkness|eternal night|something far older|last seal|no turning back)\b",
     re.IGNORECASE,
 )
 
 
-def normalize_dialogue_for_speech(text: str) -> tuple[str, int]:
+class _KokoroClient:
+    """Thread-safe persistent subprocess client for local Kokoro-82M synthesis."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+
+    def available(self) -> bool:
+        return (
+            TTS_PYTHON.exists()
+            and KOKORO_WORKER.exists()
+            and KOKORO_MODEL.exists()
+            and KOKORO_VOICES.exists()
+        )
+
+    def _ensure_started(self) -> bool:
+        if not self.available():
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        try:
+            self._proc = subprocess.Popen(
+                [str(TTS_PYTHON), str(KOKORO_WORKER), str(KOKORO_MODEL), str(KOKORO_VOICES)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            ready_line = self._proc.stdout.readline() if self._proc.stdout else ""
+            data = json.loads(ready_line) if ready_line.strip() else {}
+            return bool(data.get("ready"))
+        except Exception:
+            self._proc = None
+            return False
+
+    def synthesize(
+        self,
+        text: str,
+        voice: str,
+        speed: float,
+        out_wav: Path,
+        blend_voice: Optional[str] = None,
+        blend_weight: float = 0.0,
+    ) -> bool:
+        with self._lock:
+            if not self._ensure_started() or not self._proc or not self._proc.stdin or not self._proc.stdout:
+                return False
+            payload = {
+                "text": text,
+                "voice": voice,
+                "speed": speed,
+                "out_path": str(out_wav),
+            }
+            if blend_voice and blend_weight > 0.0:
+                payload["blend_voice"] = blend_voice
+                payload["blend_weight"] = blend_weight
+            try:
+                self._proc.stdin.write(json.dumps(payload) + "\n")
+                self._proc.stdin.flush()
+                resp_line = self._proc.stdout.readline()
+                if not resp_line:
+                    self._proc = None
+                    return False
+                resp = json.loads(resp_line)
+                return bool(resp.get("ok")) and out_wav.exists() and out_wav.stat().st_size > 1024
+            except Exception:
+                self._proc = None
+                return False
+
+
+_KOKORO = _KokoroClient()
+
+
+def detect_scene_mood(
+    dialogue: str = "",
+    voice_preset: VoicePresetId = "narrator",
+    vfx: str = "none",
+    camera_move: str = "push_in",
+) -> SceneMood:
+    """Automatically infer the scene's dramatic mood from dialogue, voice role, and visuals."""
+    raw = dialogue.strip()
+    tag_match = _EMOTION_TAG_RE.match(raw)
+    if tag_match:
+        tag = tag_match.group(1).lower()
+        if tag == "monster":
+            return "monster"
+        if tag in ("excited", "angry", "shout", "battle"):
+            return "battle"
+        if tag in ("sad", "calm", "whisper"):
+            return "emotional"
+        if tag in ("epic", "dramatic"):
+            return "dramatic"
+
+    if voice_preset == "monster":
+        return "monster"
+    if vfx in ("speed_lines", "impact_flash") or camera_move == "action_shake":
+        return "battle"
+    if raw.count("!") >= 2 or _BATTLE_WORDS_RE.search(raw):
+        return "battle"
+    if _EMOTIONAL_WORDS_RE.search(raw):
+        return "emotional"
+    if voice_preset == "rival" or vfx == "vignette" or camera_move == "dramatic_zoom" or _DRAMATIC_WORDS_RE.search(raw):
+        return "dramatic"
+    return "normal"
+
+
+def normalize_dialogue_for_speech(text: str) -> tuple[str, float]:
     """
-    Convert ALL-CAPS comic/anime speech bubble OCR into natural sentence-cased
-    English so neural TTS uses human phrasing and breath cadence instead of
-    flat robotic shouting. Also returns a gentle speaking-rate delta (%)
-    inferred from punctuation, emotion keywords, or optional [emotion] tags.
+    Convert ALL-CAPS comic bubbles into natural sentence-cased English with
+    natural breathing pauses so neural TTS delivers human acting cadence.
+    Returns (cleaned_text, speed_multiplier_delta).
     """
     raw = text.strip()
     if not raw:
-        return "", 0
+        return "", 0.0
 
-    rate_delta = 0
-
-    # 1. Optional explicit emotion tag like [whisper] or [battle]
+    speed_delta = 0.0
     tag_match = _EMOTION_TAG_RE.match(raw)
     if tag_match:
         tag = tag_match.group(1).lower()
         raw = raw[tag_match.end() :].strip()
         if tag in ("excited", "angry", "shout", "battle"):
-            rate_delta = 6
-        elif tag in ("whisper", "sad", "calm", "dramatic"):
-            rate_delta = -7
-        elif tag == "epic":
-            rate_delta = -4
+            speed_delta = 0.07
+        elif tag in ("whisper", "sad", "calm"):
+            speed_delta = -0.07
+        elif tag in ("epic", "dramatic", "monster"):
+            speed_delta = -0.09
 
-    # 2. Clean stray OCR noise & normalize pauses
     cleaned = re.sub(r"\s+", " ", raw)
     cleaned = cleaned.replace("...", ", ... ")
     cleaned = re.sub(r"\s+([,.!?])", r"\1", cleaned)
 
-    # 3. Convert ALL-CAPS comic bubbles to natural sentence case
+    # Convert ALL-CAPS comic bubbles to natural sentence case
     letters = [ch for ch in cleaned if ch.isalpha()]
     if letters and (sum(1 for ch in letters if ch.isupper()) / len(letters)) > 0.72:
         lower = cleaned.lower()
-        # Capitalize start of string and after sentence punctuation
         parts = re.split(r"([.!?]+\s+)", lower)
         cased_parts: list[str] = []
         for idx, part in enumerate(parts):
             if idx % 2 == 0 and part:
-                # Capitalize first alphabetic char
                 m = re.search(r"[a-z]", part)
                 if m:
                     i = m.start()
                     part = part[:i] + part[i].upper() + part[i + 1 :]
             cased_parts.append(part)
         cleaned = "".join(cased_parts)
-
-        # Restore standalone pronoun "I" and contractions (I'm, I'll, I've, I'd)
         cleaned = re.sub(r"\bi(?=(?:'[a-z]+)?\b)", "I", cleaned)
-        # Restore common proper nouns in our anime cast
         for name in ("Ren", "Sora", "Mina", "Kaito", "Vael", "Lord Vael"):
             cleaned = re.sub(rf"\b{name.lower()}\b", name, cleaned)
 
-    # 4. Infer natural anime pacing from punctuation & context if no explicit tag
-    if rate_delta == 0:
-        exclamations = cleaned.count("!")
-        if exclamations >= 2 or _URGENT_WORDS_RE.search(cleaned):
-            rate_delta = 4
-        elif "..." in cleaned or _CALM_WORDS_RE.search(cleaned):
-            rate_delta = -5
-
-    return cleaned.strip(), rate_delta
+    return cleaned.strip(), speed_delta
 
 
-def _master_voice_clip(raw_audio: Path, mastered_out: Path) -> Path:
+def _master_voice_clip(
+    raw_audio: Path,
+    mastered_out: Path,
+    voice_preset: VoicePresetId,
+    mood: SceneMood,
+) -> Path:
     """
-    Apply subtle anime-dub studio vocal mastering via FFmpeg:
-    - High-pass at 85 Hz to remove mud
-    - Warm low-mid body (+1.5 dB @ 240 Hz)
-    - Crisp vocal presence (+2.0 dB @ 3.2 kHz)
-    - Gentle de-essing (-1.5 dB @ 7.5 kHz) to remove digital TTS harshness
-    - Smooth broadcast vocal compression so speech sits naturally over BGM
+    Apply cinematic anime-dub studio vocal mastering via FFmpeg:
+    - For `monster`: dual-layer demonic pitch shift + sub-octave growl + cavern reverb
+      + sub-bass boost (terrifying anime monster voice with clear intelligibility).
+    - For `rival`: commanding dark presence + subtle throne-hall reverb.
+    - For human voices (`female`, `male`, `little_girl`, `little_boy`, etc.): warm studio
+      booth presence, de-essing, and dynamic smoothness so voices never sound robotic.
     """
     if not shutil.which("ffmpeg"):
         if raw_audio != mastered_out:
             shutil.copyfile(raw_audio, mastered_out)
         return mastered_out
 
-    af_chain = (
-        "highpass=f=85,"
-        "equalizer=f=240:t=q:w=1.2:g=1.5,"
-        "equalizer=f=3200:t=q:w=1.4:g=2.0,"
-        "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
-        "acompressor=threshold=-20dB:ratio=2.4:attack=15:release=120:makeup=2,"
-        "alimiter=limit=0.95"
-    )
-    res = subprocess.run(
-        [
+    if voice_preset == "monster" or mood == "monster":
+        # Dual-layer cinematic anime monster / demon voice FX
+        fc = (
+            "[0:a]aresample=48000,asplit=2[m1][m2];"
+            # Core deep monstrous growl (pitch -24%, tempo restored cleanly)
+            "[m1]asetrate=48000*0.76,aresample=48000,atempo=1.315,"
+            "equalizer=f=110:t=q:w=1.1:g=6,equalizer=f=2400:t=q:w=1.3:g=3[core];"
+            # Sub-octave demonic undertone layered quietly beneath
+            "[m2]asetrate=48000*0.58,aresample=48000,atempo=1.724,"
+            "lowpass=f=320,volume=0.42[sub];"
+            "[core][sub]amix=inputs=2:normalize=0,"
+            "aecho=0.85:0.75:45|95:0.32|0.18,"
+            "acompressor=threshold=-18dB:ratio=3:attack=10:release=110:makeup=3,"
+            "alimiter=limit=0.95[aout]"
+        )
+        cmd = [
             "ffmpeg",
             "-y",
             "-i",
             str(raw_audio),
-            "-af",
-            af_chain,
+            "-filter_complex",
+            fc,
+            "-map",
+            "[aout]",
             "-acodec",
             "libmp3lame",
             "-b:a",
             "192k",
             "-ar",
             "48000",
+            "-ac",
+            "2",
             str(mastered_out),
-        ],
-        capture_output=True,
-    )
+        ]
+    elif voice_preset == "rival":
+        # Deep dramatic villain with subtle dark hall air
+        af = (
+            "highpass=f=75,"
+            "equalizer=f=180:t=q:w=1.2:g=3.0,"
+            "equalizer=f=2800:t=q:w=1.4:g=2.2,"
+            "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
+            "aecho=0.9:0.85:32:0.12,"
+            "acompressor=threshold=-20dB:ratio=2.5:attack=14:release=120:makeup=2.2,"
+            "alimiter=limit=0.95"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_audio),
+            "-af",
+            af,
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(mastered_out),
+        ]
+    else:
+        # Warm human anime dubbing-booth vocal mastering (scene-tuned)
+        presence_gain = 2.6 if mood == "battle" else 1.8
+        warmth_gain = 2.0 if mood == "emotional" else 1.4
+        af = (
+            "highpass=f=85,"
+            f"equalizer=f=240:t=q:w=1.2:g={warmth_gain:.1f},"
+            f"equalizer=f=3100:t=q:w=1.4:g={presence_gain:.1f},"
+            "equalizer=f=7600:t=q:w=1.5:g=-1.4,"
+            "aecho=0.92:0.88:18:0.05,"
+            "acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120:makeup=2,"
+            "alimiter=limit=0.95"
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_audio),
+            "-af",
+            af,
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(mastered_out),
+        ]
+
+    res = subprocess.run(cmd, capture_output=True)
     if res.returncode == 0 and mastered_out.exists() and mastered_out.stat().st_size > 1024:
         return mastered_out
     if raw_audio != mastered_out and raw_audio.exists():
@@ -257,17 +456,18 @@ def infer_character_voice(
     filename_hint: str = "",
 ) -> VoicePresetId:
     """
-    Automatically pick an appropriate female, male, little_girl, little_boy, or rival voice
-    based on speaker name, filename/series context, or dialogue cues.
+    Automatically pick an appropriate female, male, little_girl, little_boy,
+    monster, or rival voice based on speaker name, filename, or dialogue cues.
     """
     clean_hint = re.sub(r"[_\-\.]+", " ", filename_hint)
     combined = f"{speaker_name} {clean_hint} {dialogue}".strip()
     if not combined:
         return "narrator"
 
-    # Priority 1: Explicit speaker name & filename cues
     primary = f"{speaker_name} {clean_hint}".strip()
     if primary:
+        if _MONSTER_RE.search(primary):
+            return "monster"
         if _RIVAL_RE.search(primary):
             return "rival"
         if _LITTLE_GIRL_RE.search(primary):
@@ -279,7 +479,8 @@ def infer_character_voice(
         if _MALE_RE.search(primary):
             return "male"
 
-    # Priority 2: Dialogue cues
+    if _MONSTER_RE.search(dialogue):
+        return "monster"
     if _LITTLE_GIRL_RE.search(dialogue):
         return "little_girl"
     if _LITTLE_BOY_RE.search(dialogue):
@@ -311,22 +512,12 @@ def probe_audio_duration(audio_path: Path) -> float:
         return 2.0
 
 
-async def _try_edge_tts(
-    text: str,
-    voice: str,
-    rate_str: str,
-    pitch_str: str,
-    raw_out: Path,
-) -> bool:
+async def _try_edge_tts(text: str, voice: str, rate_str: str, raw_out: Path) -> bool:
     import edge_tts
 
     kwargs: dict[str, str] = {"voice": voice}
     if rate_str != "+0%":
         kwargs["rate"] = rate_str
-    # MultilingualNeural voices sound most natural without pitch overrides
-    if "Multilingual" not in voice and pitch_str != "+0Hz":
-        kwargs["pitch"] = pitch_str
-
     for attempt in range(2):
         try:
             communicate = edge_tts.Communicate(text, **kwargs)
@@ -337,7 +528,7 @@ async def _try_edge_tts(
         except Exception:
             raw_out.unlink(missing_ok=True)
             if attempt == 0:
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.3)
     return False
 
 
@@ -345,74 +536,69 @@ async def synthesize_speech(
     text: str,
     voice_preset: VoicePresetId,
     output_path: Path,
+    vfx: str = "none",
+    camera_move: str = "push_in",
 ) -> Optional[Path]:
     """
-    Synthesize natural, studio-mastered anime dialogue using verified Neural
-    Edge-TTS voices with sentence-case normalization, automatic emotion pacing,
-    neural voice fallback (avoiding robotic macOS `say` unless offline), and
-    FFmpeg studio vocal mastering.
+    Synthesize genuinely natural, scene-aware human & monster anime dialogue:
+    1. Primary: Local Kokoro-82M ONNX neural actor voices (with scene-aware
+       voice casting, acting speed, and FFmpeg dubbing-booth / monster FX).
+    2. Fallback: Verified Edge-TTS neural voices -> studio mastering.
     """
-    spoken_text, rate_delta = normalize_dialogue_for_speech(text)
+    spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
         return None
 
+    mood = detect_scene_mood(text, voice_preset, vfx=vfx, camera_move=camera_move)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = VOICE_MAP.get(voice_preset, VOICE_MAP["narrator"])
 
-    base_rate = int(cfg.get("base_rate", "0"))
-    final_rate = max(-15, min(15, base_rate + rate_delta))
-    rate_str = f"{final_rate:+d}%"
-    pitch_str = cfg.get("pitch", "+0Hz")
+    # Compute natural scene-aware speed
+    base_speed = float(cfg.get("kokoro_speed", "1.0"))
+    mood_delta = 0.0
+    if tag_speed_delta != 0.0:
+        mood_delta = tag_speed_delta
+    elif mood == "battle":
+        mood_delta = 0.06
+    elif mood == "dramatic":
+        mood_delta = -0.06
+    elif mood == "emotional":
+        mood_delta = -0.05
+    elif mood == "monster":
+        mood_delta = -0.08
+    final_speed = max(0.75, min(1.22, base_speed + mood_delta))
 
+    # Pick scene-appropriate Kokoro voice (e.g. intense battle delivery vs warm dialogue)
+    kokoro_voice = cfg["kokoro_battle_voice"] if mood == "battle" else cfg["kokoro_voice"]
+    raw_wav = output_path.with_suffix(".kokoro.wav")
+
+    # 1. Primary: Local Kokoro-82M Neural Voice Acting
+    if _KOKORO.available():
+        ok = await asyncio.to_thread(
+            _KOKORO.synthesize,
+            spoken_text,
+            kokoro_voice,
+            final_speed,
+            raw_wav,
+        )
+        if ok:
+            _master_voice_clip(raw_wav, output_path, voice_preset, mood)
+            raw_wav.unlink(missing_ok=True)
+            if output_path.exists() and output_path.stat().st_size > 1024:
+                return output_path
+        raw_wav.unlink(missing_ok=True)
+
+    # 2. Fallback: Verified Edge-TTS Neural voices
     raw_mp3 = output_path.with_suffix(".raw.mp3")
-
-    # Primary & Secondary Neural Edge-TTS voices (never fall back to robotic `say` on a single glitch)
+    rate_pct = int(round((final_speed - 1.0) * 100))
+    rate_str = f"{max(-15, min(15, rate_pct)):+d}%"
     for voice_name in (cfg["edge_voice"], cfg.get("fallback_voice", "en-US-JennyNeural")):
-        if await _try_edge_tts(spoken_text, voice_name, rate_str, pitch_str, raw_mp3):
-            _master_voice_clip(raw_mp3, output_path)
+        if await _try_edge_tts(spoken_text, voice_name, rate_str, raw_mp3):
+            _master_voice_clip(raw_mp3, output_path, voice_preset, mood)
             raw_mp3.unlink(missing_ok=True)
             if output_path.exists() and output_path.stat().st_size > 1024:
                 return output_path
-
     raw_mp3.unlink(missing_ok=True)
-
-    # Last-resort offline fallback: macOS local `say` -> studio-mastered mp3
-    if shutil.which("say") and shutil.which("ffmpeg"):
-        aiff_path = output_path.with_suffix(".aiff")
-        try:
-            say_res = subprocess.run(
-                ["say", "-v", cfg["mac_voice"], "-o", str(aiff_path), spoken_text],
-                capture_output=True,
-            )
-            if say_res.returncode != 0 or not aiff_path.exists():
-                subprocess.run(
-                    ["say", "-o", str(aiff_path), spoken_text],
-                    check=True,
-                    capture_output=True,
-                )
-
-            pitch_factor = float(cfg.get("mac_pitch_factor", "1.0"))
-            ff_cmd = ["ffmpeg", "-y", "-i", str(aiff_path)]
-            if abs(pitch_factor - 1.0) > 0.02:
-                inv_tempo = max(0.5, min(2.0, 1.0 / pitch_factor))
-                ff_cmd.extend(
-                    [
-                        "-af",
-                        f"asetrate=22050*{pitch_factor:.3f},aresample=48000,atempo={inv_tempo:.3f}",
-                    ]
-                )
-            ff_cmd.extend(["-acodec", "libmp3lame", "-b:a", "192k", str(raw_mp3)])
-            subprocess.run(ff_cmd, check=True, capture_output=True)
-            aiff_path.unlink(missing_ok=True)
-            if raw_mp3.exists() and raw_mp3.stat().st_size > 1024:
-                _master_voice_clip(raw_mp3, output_path)
-                raw_mp3.unlink(missing_ok=True)
-                return output_path
-            raw_mp3.unlink(missing_ok=True)
-        except Exception:
-            aiff_path.unlink(missing_ok=True)
-            raw_mp3.unlink(missing_ok=True)
-            output_path.unlink(missing_ok=True)
 
     return None
 
@@ -440,10 +626,6 @@ def build_subtitles(
     width: int,
     height: int,
 ) -> None:
-    """
-    Generate both YouTube-ready .SRT captions and anime-styled .ASS subtitles
-    for optional burn-in.
-    """
     srt_lines: list[str] = []
     ass_events: list[str] = []
     sub_idx = 1
@@ -486,5 +668,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     ass_path.write_text(ass_header + "\n".join(ass_events) + "\n", encoding="utf-8")
 
 
-def synthesize_sync(text: str, voice_preset: VoicePresetId, output_path: Path) -> Optional[Path]:
-    return asyncio.run(synthesize_speech(text, voice_preset, output_path))
+def synthesize_sync(
+    text: str,
+    voice_preset: VoicePresetId,
+    output_path: Path,
+    vfx: str = "none",
+    camera_move: str = "push_in",
+) -> Optional[Path]:
+    return asyncio.run(
+        synthesize_speech(text, voice_preset, output_path, vfx=vfx, camera_move=camera_move)
+    )

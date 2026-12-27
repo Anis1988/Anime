@@ -12,8 +12,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from models import AnimeStyle, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
+from services.sound_fx import generate_scene_sfx
 from services.voice_engine import (
     build_subtitles,
+    detect_scene_mood,
     probe_audio_duration,
     synthesize_sync,
 )
@@ -430,11 +432,25 @@ def render_episode(
         if progress_cb:
             progress_cb(pct, f"Rendering shot {idx + 1}/{total_shots} ({shot.camera_move})...")
 
-        # 1. Voice track
+        # 1. Scene mood, natural neural voice track & procedural anime SFX
+        scene_mood = detect_scene_mood(
+            shot.dialogue,
+            shot.voice_preset,
+            vfx=shot.vfx,
+            camera_move=shot.camera_move,
+        )
         voice_path: Optional[Path] = None
         if shot.dialogue.strip():
             voice_out = work_dir / f"voice_{idx:04d}.mp3"
-            voice_path = synthesize_sync(shot.dialogue, shot.voice_preset, voice_out)
+            voice_path = synthesize_sync(
+                shot.dialogue,
+                shot.voice_preset,
+                voice_out,
+                vfx=shot.vfx,
+                camera_move=shot.camera_move,
+            )
+
+        sfx_path = generate_scene_sfx(scene_mood, work_dir / f"sfx_{idx:04d}.wav")
 
         effective_duration = shot.duration_sec
         if voice_path and voice_path.exists():
@@ -484,16 +500,37 @@ def render_episode(
         clip_path = work_dir / f"clip_{idx:04d}.mp4"
 
         cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
-        if voice_path and voice_path.exists():
+        has_voice = bool(voice_path and voice_path.exists())
+        if has_voice:
             cmd.extend(["-i", str(voice_path)])
-            af_part = f"[1:a]apad=whole_dur={effective_duration:.3f}[aout]"
         else:
             cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
-            af_part = "[1:a]anull[aout]"
+
+        next_idx = 2
+        if sfx_path and sfx_path.exists():
+            sfx_idx = next_idx
+            next_idx += 1
+            cmd.extend(["-i", str(sfx_path)])
+            sfx_vol = 0.34 if scene_mood == "monster" else 0.26
+            if has_voice:
+                af_part = (
+                    f"[1:a]apad=whole_dur={effective_duration:.3f}[vox];"
+                    f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[sfx];"
+                    f"[vox][sfx]amix=inputs=2:duration=first:normalize=0[aout]"
+                )
+            else:
+                af_part = f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[aout]"
+        else:
+            if has_voice:
+                af_part = f"[1:a]apad=whole_dur={effective_duration:.3f}[aout]"
+            else:
+                af_part = "[1:a]anull[aout]"
 
         if sub_png and sub_png.exists():
+            sub_idx = next_idx
+            next_idx += 1
             cmd.extend(["-i", str(sub_png)])
-            fc = f"[0:v]{vf_core}[base];[base][2:v]overlay=0:0,format=yuv420p[vout];{af_part}"
+            fc = f"[0:v]{vf_core}[base];[base][{sub_idx}:v]overlay=0:0,format=yuv420p[vout];{af_part}"
         else:
             fc = f"[0:v]{vf_core},format=yuv420p[vout];{af_part}"
 
@@ -532,6 +569,8 @@ def render_episode(
             sub_png.unlink(missing_ok=True)
         if voice_path:
             voice_path.unlink(missing_ok=True)
+        if sfx_path:
+            sfx_path.unlink(missing_ok=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg shot render failed: {res.stderr[-500:]}")
         shot_clips.append(clip_path)
@@ -585,8 +624,10 @@ def render_episode(
 
     cmd = ["ffmpeg", "-y", "-i", str(raw_concat), "-stream_loop", "-1", "-i", str(bgm_path)]
     af_fc = (
-        f"[1:a]volume={bgm_vol:.2f}[bgm];"
-        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2,"
+        f"[0:a]asplit=2[vox_mix][vox_sc];"
+        f"[1:a]volume={bgm_vol:.2f}[bgm_raw];"
+        f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.02:ratio=5:attack=18:release=260[bgm_ducked];"
+        f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:normalize=0,"
         f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
     )
 
