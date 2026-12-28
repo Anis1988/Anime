@@ -91,6 +91,7 @@ class Episode(BaseModel):
     last_render_path: Optional[str] = None
     last_thumb_path: Optional[str] = None
     last_srt_path: Optional[str] = None
+    last_render_elapsed_sec: Optional[float] = None
 
 
 class SeriesProject(BaseModel):
@@ -106,6 +107,7 @@ class RenderStatus(BaseModel):
     status: Literal["queued", "rendering", "completed", "failed"]
     progress: int = 0
     stage: str = "Queued"
+    elapsed_sec: float = 0.0
     error: Optional[str] = None
     video_url: Optional[str] = None
     srt_url: Optional[str] = None

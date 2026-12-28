@@ -79,6 +79,7 @@ export interface Episode {
   last_render_video_url: string | null;
   last_render_srt_url: string | null;
   last_render_thumb_url: string | null;
+  last_render_elapsed_sec?: number | null;
 }
 
 export interface SeriesProject {
@@ -94,6 +95,7 @@ export interface RenderStatus {
   status: "queued" | "rendering" | "completed" | "failed";
   progress: number;
   stage: string;
+  elapsed_sec?: number;
   error: string | null;
   video_url: string | null;
   srt_url: string | null;

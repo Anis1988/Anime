@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Clock,
   Download,
   Film,
   FolderCheck,
@@ -27,6 +28,16 @@ function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatElapsed(sec: number): string {
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const total = Math.round(sec);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const rem = total % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${rem}s`;
+  return `${mins}m ${rem}s`;
 }
 
 export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
@@ -78,10 +89,35 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
     renderStatus?.status === "queued" ||
     renderStatus?.status === "rendering";
 
+  const [liveElapsed, setLiveElapsed] = useState(0);
+  const startTimeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (isRendering) {
+      if (startTimeRef.current === null) {
+        startTimeRef.current = Date.now();
+        setLiveElapsed(0);
+      }
+      const timer = window.setInterval(() => {
+        if (startTimeRef.current !== null) {
+          setLiveElapsed((Date.now() - startTimeRef.current) / 1000);
+        }
+      }, 250);
+      return () => window.clearInterval(timer);
+    } else {
+      startTimeRef.current = null;
+    }
+  }, [isRendering]);
+
   const readyVideoUrl =
     renderStatus?.status === "completed" && renderStatus.video_url
       ? renderStatus.video_url
       : episode.last_render_video_url;
+
+  const finalElapsedSec =
+    renderStatus?.status === "completed" && typeof renderStatus.elapsed_sec === "number"
+      ? renderStatus.elapsed_sec
+      : episode.last_render_elapsed_sec ?? null;
 
   return (
     <main className="flex flex-1 flex-col items-center overflow-y-auto px-4 py-10">
@@ -213,6 +249,9 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
                   {generating
                     ? uploadProgressText || "Uploading, slicing & reading speech bubbles..."
                     : `${renderStatus?.stage || "Rendering high-quality video..."} (${renderStatus?.progress ?? 0}%)`}
+                  <span className="ml-1 rounded bg-black/25 px-1.5 py-0.5 font-mono text-xs">
+                    {formatElapsed(liveElapsed)}
+                  </span>
                 </>
               ) : (
                 <>
@@ -249,11 +288,19 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
                   Your High-Quality Video is Ready
                 </h2>
               </div>
-              <span className="flex items-center gap-1.5 font-mono text-xs text-studio-muted">
-                <FolderCheck className="h-3.5 w-3.5 text-emerald-400" />
-                Saved in video_generated/ · {episode.shots.length} shots ·{" "}
-                {episode.resolution.toUpperCase()}
-              </span>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-studio-muted">
+                {finalElapsedSec !== null && (
+                  <span className="flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                    <Clock className="h-3 w-3" />
+                    Produced in {formatElapsed(finalElapsedSec)}
+                  </span>
+                )}
+                <span className="flex items-center gap-1.5">
+                  <FolderCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  video_generated/ · {episode.shots.length} shots ·{" "}
+                  {episode.resolution.toUpperCase()}
+                </span>
+              </div>
             </div>
 
             <video

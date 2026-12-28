@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Clock,
   Film,
   Play,
   RefreshCw,
@@ -51,6 +52,19 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
 
   const isRendering =
     renderStatus?.status === "queued" || renderStatus?.status === "rendering";
+
+  const formatElapsed = (sec: number): string => {
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const total = Math.round(sec);
+    const mins = Math.floor(total / 60);
+    const rem = total % 60;
+    return `${mins}m ${rem}s`;
+  };
+
+  const finalElapsedSec =
+    renderStatus?.status === "completed" && typeof renderStatus.elapsed_sec === "number"
+      ? renderStatus.elapsed_sec
+      : episode.last_render_elapsed_sec ?? null;
 
   const videoUrl = episode.last_render_video_url || renderStatus?.video_url || null;
   const cacheBustedVideoUrl = videoUrl ? `${videoUrl}?v=${renderVersion}` : null;
@@ -139,6 +153,12 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
             <span className="font-mono text-[11px] text-studio-ink">
               {renderStatus?.progress ?? 0}%
             </span>
+            {typeof renderStatus?.elapsed_sec === "number" && (
+              <span className="flex items-center gap-1 rounded bg-studio-surface px-1.5 py-0.5 font-mono text-[11px] text-studio-cobalt">
+                <Clock className="h-3 w-3" />
+                {formatElapsed(renderStatus.elapsed_sec)}
+              </span>
+            )}
           </div>
         ) : hasUnsavedEdits ? (
           <button
@@ -150,9 +170,17 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
             Apply Edits to Video
           </button>
         ) : (
-          <span className="font-mono text-[11px] text-studio-muted">
-            {episode.aspect_ratio} · {episode.resolution.toUpperCase()}
-          </span>
+          <div className="flex items-center gap-2 font-mono text-[11px] text-studio-muted">
+            {finalElapsedSec !== null && (
+              <span className="flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300">
+                <Clock className="h-3 w-3" />
+                Rendered in {formatElapsed(finalElapsedSec)}
+              </span>
+            )}
+            <span>
+              {episode.aspect_ratio} · {episode.resolution.toUpperCase()}
+            </span>
+          </div>
         )}
       </div>
 

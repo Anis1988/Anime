@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,7 @@ app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="rende
 app.mount("/media/previews", StaticFiles(directory=str(PREVIEWS_DIR)), name="previews")
 
 RENDER_JOBS: dict[str, RenderStatus] = {}
+RENDER_START_TIMES: dict[str, float] = {}
 
 _AUTO_CAMERA_SEQUENCE = [
     "push_in",
@@ -186,6 +188,7 @@ def reset_episode_shots(episode_id: str) -> Episode:
     ep.last_render_path = None
     ep.last_srt_path = None
     ep.last_thumb_path = None
+    ep.last_render_elapsed_sec = None
     _save_project(project)
     return ep
 
@@ -400,12 +403,15 @@ def start_render(episode_id: str) -> RenderStatus:
         raise HTTPException(status_code=400, detail="Add at least one manhwa panel first.")
 
     job_id = uuid.uuid4().hex[:12]
+    started_at = time.monotonic()
+    RENDER_START_TIMES[job_id] = started_at
     status = RenderStatus(
         job_id=job_id,
         episode_id=episode_id,
         status="queued",
         progress=0,
         stage="Queued for high-quality 2D anime rendering...",
+        elapsed_sec=0.0,
     )
     RENDER_JOBS[job_id] = status
 
@@ -416,6 +422,7 @@ def start_render(episode_id: str) -> RenderStatus:
         def on_progress(pct: int, stage: str) -> None:
             job.progress = pct
             job.stage = stage
+            job.elapsed_sec = round(time.monotonic() - started_at, 1)
 
         job_work = WORK_DIR / f"job_{job_id}"
         try:
@@ -434,8 +441,9 @@ def start_render(episode_id: str) -> RenderStatus:
             video_url = f"/media/renders/{outputs['video_path'].name}"
             srt_url = f"/media/renders/{outputs['srt_path'].name}"
             thumb_url = f"/media/renders/{thumb_path.name}"
+            total_elapsed = round(time.monotonic() - started_at, 1)
 
-            # Persist render links onto the episode
+            # Persist render links & elapsed time onto the episode
             fresh_project = _load_project()
             fresh_ep = _find_episode(fresh_project, episode_id)
             fresh_ep.last_render_video_url = video_url
@@ -444,19 +452,23 @@ def start_render(episode_id: str) -> RenderStatus:
             fresh_ep.last_render_path = str(outputs["video_path"].resolve())
             fresh_ep.last_srt_path = str(outputs["srt_path"].resolve())
             fresh_ep.last_thumb_path = str(thumb_path.resolve())
+            fresh_ep.last_render_elapsed_sec = total_elapsed
             _save_project(fresh_project)
 
             job.status = "completed"
             job.progress = 100
+            job.elapsed_sec = total_elapsed
             job.stage = "Saved in video_generated/ & ready to download!"
             job.video_url = video_url
             job.srt_url = srt_url
             job.thumbnail_url = thumb_url
         except Exception as exc:
             job.status = "failed"
+            job.elapsed_sec = round(time.monotonic() - started_at, 1)
             job.error = str(exc)
             job.stage = "Render failed"
         finally:
+            RENDER_START_TIMES.pop(job_id, None)
             shutil.rmtree(job_work, ignore_errors=True)
 
     threading.Thread(target=_run_job, daemon=True).start()
@@ -486,6 +498,8 @@ def get_render_status(job_id: str) -> RenderStatus:
     job = RENDER_JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Render job not found")
+    if job.status in ("queued", "rendering") and job_id in RENDER_START_TIMES:
+        job.elapsed_sec = round(time.monotonic() - RENDER_START_TIMES[job_id], 1)
     return job
 
 
