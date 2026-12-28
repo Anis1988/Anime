@@ -35,17 +35,21 @@ SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
 VoiceEngine = Literal["local", "gemini", "elevenlabs"]
 
 VoicePresetId = Literal[
-    "female",
+    "protagonist",
     "male",
-    "little_girl",
+    "male_deep",
+    "male_calm",
+    "mentor",
+    "rival",
+    "female_lead",
+    "female",
+    "female_mature",
+    "female_soft",
     "little_boy",
+    "little_girl",
+    "sidekick",
     "monster",
     "narrator",
-    "protagonist",
-    "female_lead",
-    "rival",
-    "mentor",
-    "sidekick",
 ]
 
 
@@ -72,7 +76,7 @@ class Episode(BaseModel):
     aspect_ratio: AspectRatio = "16:9"
     resolution: ResolutionPreset = "1080p"
     fps: Literal[24, 30] = 24
-    burn_subtitles: bool = True
+    burn_subtitles: bool = False
     subtitle_style: SubtitleStyle = "manga_ink"
     voice_engine: VoiceEngine = "local"
     bgm_filename: Optional[str] = None

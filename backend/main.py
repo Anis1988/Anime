@@ -124,7 +124,12 @@ def health() -> dict[str, Any]:
         "gemini_tts_configured": is_gemini_tts_configured(),
         "elevenlabs_configured": is_elevenlabs_configured(),
         "voices": [
-            {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
+            {
+                "id": k,
+                "label": v["label"],
+                "category": v.get("category", "Other"),
+                "edge_voice": v["edge_voice"],
+            }
             for k, v in VOICE_MAP.items()
         ],
     }
@@ -157,13 +162,30 @@ def create_episode(title: str = Form(default="")) -> Episode:
     return ep
 
 
+@app.post("/api/episodes/reset-all", response_model=SeriesProject)
+def delete_all_episodes() -> SeriesProject:
+    """Delete all episodes at once and reset to a single clean Episode 1."""
+    project = _load_project()
+    project.episodes = [
+        Episode(id=uuid.uuid4().hex[:10], number=1, title="Episode 1", burn_subtitles=False)
+    ]
+    _save_project(project)
+    return project
+
+
 @app.post("/api/episodes/{episode_id}/reset-shots", response_model=Episode)
 def reset_episode_shots(episode_id: str) -> Episode:
-    """Clear an episode's shots before a chunked multi-batch (up to 1-2 GB) upload."""
+    """Delete all panels/shots for 1 episode at once."""
     project = _load_project()
     ep = _find_episode(project, episode_id)
     ep.shots = []
-    ep.burn_subtitles = True
+    ep.burn_subtitles = False
+    ep.last_render_video_url = None
+    ep.last_render_srt_url = None
+    ep.last_render_thumb_url = None
+    ep.last_render_path = None
+    ep.last_srt_path = None
+    ep.last_thumb_path = None
     _save_project(project)
     return ep
 
@@ -291,7 +313,7 @@ async def quick_generate_video(
     project = _load_project()
     ep = _find_episode(project, episode_id) if episode_id else project.episodes[0]
     ep.shots = []
-    ep.burn_subtitles = True
+    ep.burn_subtitles = False
 
     shot_idx = 0
     for upload in files:

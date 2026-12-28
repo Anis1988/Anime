@@ -28,17 +28,21 @@ export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
 export type VoiceEngine = "local" | "gemini" | "elevenlabs";
 
 export type VoicePresetId =
-  | "female"
-  | "male"
-  | "little_girl"
-  | "little_boy"
-  | "monster"
-  | "narrator"
   | "protagonist"
-  | "female_lead"
-  | "rival"
+  | "male"
+  | "male_deep"
+  | "male_calm"
   | "mentor"
-  | "sidekick";
+  | "rival"
+  | "female_lead"
+  | "female"
+  | "female_mature"
+  | "female_soft"
+  | "little_boy"
+  | "little_girl"
+  | "sidekick"
+  | "monster"
+  | "narrator";
 
 export interface Shot {
   id: string;
@@ -96,6 +100,7 @@ export interface RenderStatus {
 export interface VoiceOption {
   id: VoicePresetId;
   label: string;
+  category?: string;
   edge_voice: string;
 }
 

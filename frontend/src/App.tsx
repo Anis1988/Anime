@@ -6,6 +6,7 @@ import {
   Plus,
   RefreshCw,
   SlidersHorizontal,
+  Trash2,
   Wand2,
   Youtube,
 } from "lucide-react";
@@ -144,6 +145,44 @@ export const App: React.FC = () => {
       setStageMode("live");
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Could not add episode");
+    }
+  };
+
+  const handleDeleteAllEpisodes = async () => {
+    if (!project) return;
+    const confirmed = window.confirm(
+      `Delete ALL ${project.episodes.length} episode(s) and every panel inside them? This resets to a fresh empty Episode 1.`
+    );
+    if (!confirmed) return;
+    setErrorBanner(null);
+    try {
+      const fresh = await api.deleteAllEpisodes();
+      setProject(fresh);
+      setActiveEpisodeId(fresh.episodes[0]?.id ?? null);
+      setSelectedShotId(null);
+      setRenderStatus(null);
+      setHasUnsavedEdits(false);
+      setStageMode("live");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Could not delete all episodes");
+    }
+  };
+
+  const handleDeleteAllShots = async () => {
+    if (!project || !activeEpisode) return;
+    setErrorBanner(null);
+    try {
+      const clearedEp = await api.resetEpisodeShots(activeEpisode.id);
+      setProject({
+        ...project,
+        episodes: project.episodes.map((ep) => (ep.id === clearedEp.id ? clearedEp : ep)),
+      });
+      setSelectedShotId(null);
+      setRenderStatus(null);
+      setHasUnsavedEdits(false);
+      setStageMode("live");
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Could not delete all panels");
     }
   };
 
@@ -477,6 +516,16 @@ export const App: React.FC = () => {
             <Plus className="h-3.5 w-3.5" />
           </button>
 
+          <button
+            type="button"
+            onClick={handleDeleteAllEpisodes}
+            title="Delete ALL episodes at once"
+            className="flex items-center gap-1 rounded-md border border-red-500/30 bg-red-500/10 px-1.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
+          >
+            <Trash2 className="h-3 w-3" />
+            All Eps
+          </button>
+
           <select
             value={activeEpisode.anime_style}
             onChange={(e) => updateActiveEpisode({ anime_style: e.target.value as AnimeStyle })}
@@ -625,6 +674,7 @@ export const App: React.FC = () => {
           onUploadPanels={handleUploadPanels}
           onMoveShot={handleMoveShot}
           onDeleteShot={handleDeleteShot}
+          onDeleteAllShots={handleDeleteAllShots}
         />
 
         <AnimeStage

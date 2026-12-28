@@ -30,67 +30,8 @@ KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
 VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
-    "female": {
-        "kokoro_voice": "af_heart",
-        "kokoro_battle_voice": "af_bella",
-        "kokoro_speed": "0.98",
-        "edge_voice": "en-US-AvaMultilingualNeural",
-        "fallback_voice": "en-US-EmmaMultilingualNeural",
-        "mac_voice": "Samantha",
-        "mac_pitch_factor": "1.0",
-        "label": "Female (Natural Human Woman)",
-    },
-    "male": {
-        "kokoro_voice": "am_fenrir",
-        "kokoro_battle_voice": "am_onyx",
-        "kokoro_speed": "0.95",
-        "edge_voice": "en-US-ChristopherNeural",
-        "fallback_voice": "en-US-BrianMultilingualNeural",
-        "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.95",
-        "label": "Male (Deep Manga Hero)",
-    },
-    "little_girl": {
-        "kokoro_voice": "af_sky",
-        "kokoro_battle_voice": "af_nova",
-        "kokoro_speed": "1.04",
-        "edge_voice": "en-US-AnaNeural",
-        "fallback_voice": "en-GB-MaisieNeural",
-        "mac_voice": "Samantha",
-        "mac_pitch_factor": "1.18",
-        "label": "Young Girl / Child Female",
-    },
-    "little_boy": {
-        "kokoro_voice": "am_puck",
-        "kokoro_battle_voice": "am_puck",
-        "kokoro_speed": "1.05",
-        "edge_voice": "en-GB-MaisieNeural",
-        "fallback_voice": "en-US-AnaNeural",
-        "mac_voice": "Junior",
-        "mac_pitch_factor": "1.10",
-        "label": "Young Boy / Child Male",
-    },
-    "monster": {
-        "kokoro_voice": "am_onyx",
-        "kokoro_battle_voice": "am_onyx",
-        "kokoro_speed": "0.84",
-        "edge_voice": "en-GB-RyanNeural",
-        "fallback_voice": "en-US-ChristopherNeural",
-        "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.68",
-        "label": "Monster / Demon / Beast",
-    },
-    "narrator": {
-        "kokoro_voice": "am_onyx",
-        "kokoro_battle_voice": "am_onyx",
-        "kokoro_speed": "0.92",
-        "edge_voice": "en-US-ChristopherNeural",
-        "fallback_voice": "en-US-BrianMultilingualNeural",
-        "mac_voice": "Daniel",
-        "mac_pitch_factor": "0.94",
-        "label": "Narrator (Deep Epic Storyteller)",
-    },
     "protagonist": {
+        "category": "Male (Adult & Heroes)",
         "kokoro_voice": "am_fenrir",
         "kokoro_battle_voice": "am_onyx",
         "kokoro_speed": "0.98",
@@ -98,29 +39,43 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
         "fallback_voice": "en-US-SteffanNeural",
         "mac_voice": "Daniel",
         "mac_pitch_factor": "0.95",
-        "label": "Protagonist (Shonen Anime Hero)",
+        "label": "Shonen Hero (Bold Deep Male)",
     },
-    "female_lead": {
-        "kokoro_voice": "af_bella",
-        "kokoro_battle_voice": "af_bella",
-        "kokoro_speed": "1.00",
-        "edge_voice": "en-US-EmmaMultilingualNeural",
-        "fallback_voice": "en-US-AvaMultilingualNeural",
-        "mac_voice": "Samantha",
-        "mac_pitch_factor": "1.0",
-        "label": "Female Lead (Expressive Heroine)",
-    },
-    "rival": {
-        "kokoro_voice": "bm_george",
+    "male": {
+        "category": "Male (Adult & Heroes)",
+        "kokoro_voice": "am_fenrir",
         "kokoro_battle_voice": "am_onyx",
-        "kokoro_speed": "0.92",
-        "edge_voice": "en-GB-RyanNeural",
-        "fallback_voice": "en-US-ChristopherNeural",
-        "mac_voice": "Oliver",
-        "mac_pitch_factor": "0.94",
-        "label": "Villain / Dark Overlord",
+        "kokoro_speed": "0.95",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-US-BrianMultilingualNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.95",
+        "label": "Male Adult (Rich Baritone)",
+    },
+    "male_deep": {
+        "category": "Male (Adult & Heroes)",
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.91",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-GB-RyanNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.88",
+        "label": "Male Titan (Ultra-Deep Bass)",
+    },
+    "male_calm": {
+        "category": "Male (Adult & Heroes)",
+        "kokoro_voice": "am_michael",
+        "kokoro_battle_voice": "am_fenrir",
+        "kokoro_speed": "0.96",
+        "edge_voice": "en-US-BrianMultilingualNeural",
+        "fallback_voice": "en-US-SteffanNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.98",
+        "label": "Male Noble (Smooth & Calm)",
     },
     "mentor": {
+        "category": "Elder, Villain & Monster",
         "kokoro_voice": "am_onyx",
         "kokoro_battle_voice": "am_onyx",
         "kokoro_speed": "0.88",
@@ -128,9 +83,87 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
         "fallback_voice": "en-GB-RyanNeural",
         "mac_voice": "Daniel",
         "mac_pitch_factor": "0.90",
-        "label": "Old Man / Elder / Mentor (Deep)",
+        "label": "Old Man / Elder (Gruff Veteran)",
+    },
+    "rival": {
+        "category": "Elder, Villain & Monster",
+        "kokoro_voice": "bm_george",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.92",
+        "edge_voice": "en-GB-RyanNeural",
+        "fallback_voice": "en-US-ChristopherNeural",
+        "mac_voice": "Oliver",
+        "mac_pitch_factor": "0.94",
+        "label": "Villain / Rival (Cold Deep)",
+    },
+    "female_lead": {
+        "category": "Female (Adult & Heroines)",
+        "kokoro_voice": "af_bella",
+        "kokoro_battle_voice": "af_bella",
+        "kokoro_speed": "1.00",
+        "edge_voice": "en-US-EmmaMultilingualNeural",
+        "fallback_voice": "en-US-AvaMultilingualNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "1.0",
+        "label": "Female Heroine (Strong & Clear)",
+    },
+    "female": {
+        "category": "Female (Adult & Heroines)",
+        "kokoro_voice": "af_heart",
+        "kokoro_battle_voice": "af_bella",
+        "kokoro_speed": "0.98",
+        "edge_voice": "en-US-AvaMultilingualNeural",
+        "fallback_voice": "en-US-EmmaMultilingualNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "1.0",
+        "label": "Female Adult (Warm Natural)",
+    },
+    "female_mature": {
+        "category": "Female (Adult & Heroines)",
+        "kokoro_voice": "bf_emma",
+        "kokoro_battle_voice": "af_bella",
+        "kokoro_speed": "0.94",
+        "edge_voice": "en-GB-SoniaNeural",
+        "fallback_voice": "en-US-AvaMultilingualNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "0.94",
+        "label": "Female Queen / Mature (Poised)",
+    },
+    "female_soft": {
+        "category": "Female (Adult & Heroines)",
+        "kokoro_voice": "af_sarah",
+        "kokoro_battle_voice": "af_heart",
+        "kokoro_speed": "0.96",
+        "edge_voice": "en-US-JennyNeural",
+        "fallback_voice": "en-US-AvaMultilingualNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "1.02",
+        "label": "Female Gentle (Soft & Emotional)",
+    },
+    "little_boy": {
+        "category": "Young & Kids",
+        "kokoro_voice": "am_puck",
+        "kokoro_battle_voice": "am_puck",
+        "kokoro_speed": "1.05",
+        "edge_voice": "en-GB-MaisieNeural",
+        "fallback_voice": "en-US-AnaNeural",
+        "mac_voice": "Junior",
+        "mac_pitch_factor": "1.10",
+        "label": "Young Boy (Energetic Kid)",
+    },
+    "little_girl": {
+        "category": "Young & Kids",
+        "kokoro_voice": "af_sky",
+        "kokoro_battle_voice": "af_nova",
+        "kokoro_speed": "1.04",
+        "edge_voice": "en-US-AnaNeural",
+        "fallback_voice": "en-GB-MaisieNeural",
+        "mac_voice": "Samantha",
+        "mac_pitch_factor": "1.18",
+        "label": "Young Girl (Bright Kid)",
     },
     "sidekick": {
+        "category": "Young & Kids",
         "kokoro_voice": "af_nova",
         "kokoro_battle_voice": "af_nova",
         "kokoro_speed": "1.05",
@@ -138,7 +171,29 @@ VOICE_MAP: dict[VoicePresetId, dict[str, str]] = {
         "fallback_voice": "en-US-JennyNeural",
         "mac_voice": "Samantha",
         "mac_pitch_factor": "1.04",
-        "label": "Sidekick / Energetic Youth",
+        "label": "Teen Sidekick (Lively Youth)",
+    },
+    "monster": {
+        "category": "Elder, Villain & Monster",
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.84",
+        "edge_voice": "en-GB-RyanNeural",
+        "fallback_voice": "en-US-ChristopherNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.68",
+        "label": "Monster / Demon / Beast (FX)",
+    },
+    "narrator": {
+        "category": "Elder, Villain & Monster",
+        "kokoro_voice": "am_onyx",
+        "kokoro_battle_voice": "am_onyx",
+        "kokoro_speed": "0.92",
+        "edge_voice": "en-US-ChristopherNeural",
+        "fallback_voice": "en-US-BrianMultilingualNeural",
+        "mac_voice": "Daniel",
+        "mac_pitch_factor": "0.94",
+        "label": "Narrator (Epic Storyteller)",
     },
 }
 
@@ -278,7 +333,11 @@ def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -
     base_map: dict[VoicePresetId, str] = {
         "female": "A realistic young adult woman in her twenties with a warm, expressive, natural American English anime dub voice",
         "female_lead": "A realistic young adult anime heroine with a clear, charismatic, emotionally expressive American English voice",
+        "female_mature": "A commanding, poised mature woman in her late thirties with a rich, smooth, regal contralto anime dub voice",
+        "female_soft": "A gentle, tender young woman with a soft, warm, deeply emotional anime voice and delicate breath",
         "male": "A bold, deeply masculine anime hero man in his late twenties with a rich, low baritone voice, strong chest resonance, slight rugged grit, and commanding English anime dub charisma",
+        "male_deep": "A towering, ultra-deep masculine warrior with a booming bass-baritone chest voice, heavy gravitas, and intimidating shonen anime power",
+        "male_calm": "A smooth, composed, deeply masculine noble swordsman with a calm, resonant baritone voice and effortless cool authority",
         "protagonist": "A fierce, deeply masculine shonen manga hero with a powerful, resonant low-baritone chest voice, heroic grit, sharp confidence, and iconic English anime dub lead intensity",
         "little_girl": "A realistic young girl around 9 years old with a bright, natural, genuine childlike voice",
         "little_boy": "A realistic young boy around 10 years old with a lively, authentic, natural childlike boy voice",
@@ -531,10 +590,10 @@ def _master_voice_clip(
             "2",
             str(mastered_out),
         ]
-    elif voice_preset in ("male", "protagonist", "mentor", "narrator"):
+    elif voice_preset in ("male", "male_deep", "male_calm", "protagonist", "mentor", "narrator"):
         # Deep masculine manga/anime hero dubbing-booth mastering (rich chest weight + heroic punch)
         presence_gain = 2.8 if mood == "battle" else 2.2
-        chest_gain = 3.8 if voice_preset == "mentor" else 3.2
+        chest_gain = 4.0 if voice_preset in ("mentor", "male_deep") else 3.2
         af = (
             "highpass=f=65,"
             f"equalizer=f=135:t=q:w=1.1:g={chest_gain:.1f},"
@@ -664,32 +723,40 @@ def probe_audio_duration(audio_path: Path) -> float:
 
 # Curated Google AI Studio Gemini TTS prebuilt studio voices (override via backend/.env)
 GEMINI_VOICE_MAP: dict[VoicePresetId, str] = {
-    "male": "Orus",          # Firm, deep masculine anime hero
-    "protagonist": "Fenrir", # Passionate, bold shonen manga hero
-    "mentor": "Algenib",     # Gravelly, deep weathered elder
-    "rival": "Charon",       # Low, cold commanding antagonist
-    "monster": "Algenib",    # Gravelly base -> dual-layer demonic monster FX
-    "narrator": "Rasalgethi",# Cinematic deep storyteller
-    "female": "Aoede",       # Natural expressive woman
-    "female_lead": "Kore",   # Strong, firm anime heroine
-    "little_girl": "Leda",   # Bright youthful girl
-    "little_boy": "Puck",    # Lively youthful boy
-    "sidekick": "Zephyr",    # Bright energetic youth
+    "protagonist": "Fenrir",   # Passionate, bold shonen manga hero
+    "male": "Orus",            # Firm, deep masculine anime hero
+    "male_deep": "Charon",     # Ultra-deep resonant bass warrior
+    "male_calm": "Algieba",    # Smooth, poised noble swordsman
+    "mentor": "Algenib",       # Gravelly, deep weathered elder
+    "rival": "Charon",         # Low, cold commanding antagonist
+    "female_lead": "Kore",     # Strong, firm anime heroine
+    "female": "Aoede",         # Natural expressive woman
+    "female_mature": "Gacrux", # Mature, poised queen/commander
+    "female_soft": "Vindemiatrix", # Soft, gentle emotional woman
+    "little_boy": "Puck",      # Lively youthful boy
+    "little_girl": "Leda",     # Bright youthful girl
+    "sidekick": "Zephyr",      # Bright energetic youth
+    "monster": "Algenib",      # Gravelly base -> dual-layer demonic monster FX
+    "narrator": "Rasalgethi",  # Cinematic deep storyteller
 }
 
 # Curated ElevenLabs premade Voice IDs per character archetype (override via backend/.env)
 ELEVENLABS_VOICE_MAP: dict[VoicePresetId, str] = {
-    "male": "pNInz6obpgDQGcFmaJgB",        # Adam (deep masculine baritone)
-    "protagonist": "TxGEqnHWrfWFTfGW9XjX", # Josh (deep resonant shonen hero)
-    "mentor": "2EiwWnXFnvU5JabPnv8n",      # Clyde (deep raspy war-veteran elder)
-    "rival": "onwK4e9ZLuTAKqWW03F9",       # Daniel (commanding aristocratic villain)
-    "monster": "2EiwWnXFnvU5JabPnv8n",     # Clyde raspy base -> dual-layer demonic monster FX
-    "narrator": "pNInz6obpgDQGcFmaJgB",    # Adam (deep cinematic storyteller)
-    "female": "EXAVITQu4vr4xnSDxMaL",      # Sarah / Bella (natural expressive woman)
-    "female_lead": "21m00Tcm4TlvDq8ikWAM", # Rachel (expressive anime heroine)
-    "little_girl": "jBpfuIE2acCO8z3wKNLl", # Gigi (bright childlike)
-    "little_boy": "TX3LPaxmHKxFdv7VOQHJ",  # Liam (youthful boy)
-    "sidekick": "AZnzlk1XvdvUeBnXmlld",    # Domi (lively energetic youth)
+    "protagonist": "TxGEqnHWrfWFTfGW9XjX",   # Josh (deep resonant shonen hero)
+    "male": "pNInz6obpgDQGcFmaJgB",          # Adam (deep masculine baritone)
+    "male_deep": "N2lVS1w4EtoT3dr4eOWO",     # Callum (hoarse, intense deep male)
+    "male_calm": "nPczCjzI2devNBz1zQrb",     # Brian (smooth resonant deep male)
+    "mentor": "2EiwWnXFnvU5JabPnv8n",        # Clyde (deep raspy war-veteran elder)
+    "rival": "onwK4e9ZLuTAKqWW03F9",         # Daniel (commanding aristocratic villain)
+    "female_lead": "21m00Tcm4TlvDq8ikWAM",   # Rachel (expressive anime heroine)
+    "female": "EXAVITQu4vr4xnSDxMaL",        # Sarah (warm natural woman)
+    "female_mature": "XB0fDUnXU5powFXDhCwa", # Charlotte (mature poised female)
+    "female_soft": "MF3mGyEYCl7XYWbV9V6O",   # Elli (soft emotional young woman)
+    "little_boy": "TX3LPaxmHKxFdv7VOQHJ",    # Liam (youthful boy)
+    "little_girl": "jBpfuIE2acCO8z3wKNLl",   # Gigi (bright childlike)
+    "sidekick": "AZnzlk1XvdvUeBnXmlld",      # Domi (lively energetic youth)
+    "monster": "2EiwWnXFnvU5JabPnv8n",       # Clyde raspy base -> dual-layer demonic monster FX
+    "narrator": "pNInz6obpgDQGcFmaJgB",      # Adam (deep cinematic storyteller)
 }
 
 
@@ -882,7 +949,7 @@ async def _try_edge_tts(text: str, voice: str, rate_str: str, raw_out: Path) -> 
 
 
 _PRESET_TURN_RE = re.compile(
-    r"^\s*\[(female_lead|female|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.+)$",
+    r"^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.+)$",
     re.IGNORECASE,
 )
 

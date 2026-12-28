@@ -40,6 +40,12 @@ export const api = {
     return checkJson(await fetch("/api/episodes", { method: "POST", body: form }));
   },
 
+  async deleteAllEpisodes(): Promise<SeriesProject> {
+    return checkJson(
+      await fetch("/api/episodes/reset-all", { method: "POST" })
+    );
+  },
+
   async resetEpisodeShots(episodeId: string): Promise<Episode> {
     return checkJson(
       await fetch(`/api/episodes/${episodeId}/reset-shots`, { method: "POST" })

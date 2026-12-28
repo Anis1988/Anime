@@ -10,6 +10,7 @@ interface PanelBinProps {
   onUploadPanels: (files: FileList, autoSlice: boolean, autoOcr: boolean) => void;
   onMoveShot: (index: number, direction: -1 | 1) => void;
   onDeleteShot: (id: string) => void;
+  onDeleteAllShots: () => void;
 }
 
 export const PanelBin: React.FC<PanelBinProps> = ({
@@ -20,6 +21,7 @@ export const PanelBin: React.FC<PanelBinProps> = ({
   onUploadPanels,
   onMoveShot,
   onDeleteShot,
+  onDeleteAllShots,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
@@ -44,15 +46,31 @@ export const PanelBin: React.FC<PanelBinProps> = ({
           onChange={handleFileChange}
           className="hidden"
         />
-        <button
-          type="button"
-          disabled={uploading}
-          onClick={() => inputRef.current?.click()}
-          className="flex items-center gap-1 rounded bg-studio-elevated px-2 py-1 text-[11px] font-medium text-studio-ink hover:bg-studio-border disabled:opacity-50"
-        >
-          <Plus className="h-3 w-3 text-studio-vermilion" />
-          {uploading ? "Adding..." : "Add"}
-        </button>
+        <div className="flex items-center gap-1">
+          {shots.length > 0 && (
+            <button
+              type="button"
+              title="Delete all panels in this episode"
+              onClick={() => {
+                if (window.confirm(`Delete all ${shots.length} panels in this episode?`)) {
+                  onDeleteAllShots();
+                }
+              }}
+              className="rounded bg-studio-elevated p-1 text-studio-muted hover:bg-studio-vermilion/20 hover:text-studio-vermilion"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => inputRef.current?.click()}
+            className="flex items-center gap-1 rounded bg-studio-elevated px-2 py-1 text-[11px] font-medium text-studio-ink hover:bg-studio-border disabled:opacity-50"
+          >
+            <Plus className="h-3 w-3 text-studio-vermilion" />
+            {uploading ? "Adding..." : "Add"}
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 space-y-1.5 overflow-y-auto p-2">

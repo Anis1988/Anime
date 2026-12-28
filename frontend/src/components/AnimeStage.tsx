@@ -227,7 +227,7 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
                     .map((ln) =>
                       ln
                         .replace(
-                          /^\s*\[(female_lead|female|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator|excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*/i,
+                          /^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator|excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*/i,
                           ""
                         )
                         .trim()
