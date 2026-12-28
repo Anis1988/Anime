@@ -27,6 +27,8 @@ export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
 
 export type VoiceEngine = "local" | "gemini" | "elevenlabs";
 
+export type BgmMood = "auto" | "shonen_action" | "dark_fantasy" | "emotional_piano" | "none";
+
 export type VoicePresetId =
   | "protagonist"
   | "male"
@@ -70,6 +72,7 @@ export interface Episode {
   burn_subtitles: boolean;
   subtitle_style?: SubtitleStyle;
   voice_engine?: VoiceEngine;
+  bgm_mood?: BgmMood;
   bgm_filename: string | null;
   bgm_volume: number;
   shots: Shot[];

@@ -34,6 +34,8 @@ SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
 
 VoiceEngine = Literal["local", "gemini", "elevenlabs"]
 
+BgmMood = Literal["auto", "shonen_action", "dark_fantasy", "emotional_piano", "none"]
+
 VoicePresetId = Literal[
     "protagonist",
     "male",
@@ -79,6 +81,7 @@ class Episode(BaseModel):
     burn_subtitles: bool = False
     subtitle_style: SubtitleStyle = "manga_ink"
     voice_engine: VoiceEngine = "local"
+    bgm_mood: BgmMood = "auto"
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
     shots: list[Shot] = Field(default_factory=list)

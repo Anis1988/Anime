@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
+import os
 import re
 import subprocess
 import textwrap
@@ -33,7 +35,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from models import AnimeStyle, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
+from models import AnimeStyle, BgmMood, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
 from services.ocr_engine import strip_scene_headers_from_text
 from services.sound_fx import generate_scene_sfx
 from services.voice_engine import (
@@ -229,37 +231,130 @@ def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int
     return f"zoompan=z='{z}':x='{x}':y='{y}':d={f}:s={w}x{h}:fps={fps}"
 
 
-def _generate_default_ambient_bgm(duration_sec: float, out_path: Path) -> Path:
+def _resolve_bgm_mood(bgm_mood: BgmMood, anime_style: AnimeStyle) -> BgmMood:
+    if bgm_mood != "auto":
+        return bgm_mood
+    if anime_style in ("dark_seinen", "cyberpunk_neon"):
+        return "dark_fantasy"
+    if anime_style == "ghibli_warm":
+        return "emotional_piano"
+    return "shonen_action"
+
+
+def _generate_mood_bgm(
+    bgm_mood: BgmMood,
+    anime_style: AnimeStyle,
+    duration_sec: float,
+    out_path: Path,
+) -> Optional[Path]:
     """
-    Synthesize a seamless, memory-efficient 24-second loopable cinematic anime ambient
-    pad WAV (~4.5 MB RAM even for 2-hour / 2 GB manhwa renders) looped cleanly by FFmpeg.
+    Synthesize a musical, loopable 48 kHz stereo anime BGM bed matching the chosen mood:
+    - `shonen_action`: rhythmic low pulse + heroic minor-pentatonic swells
+    - `dark_fantasy`: moody D-minor strings + deep sub-cello progression
+    - `emotional_piano`: gentle arpeggiated warm piano/bell chords
+    - `none`: returns None (voices & SFX only)
     """
+    mood = _resolve_bgm_mood(bgm_mood, anime_style)
+    if mood == "none":
+        return None
+
     sr = 48000
-    dur = min(24.0, max(4.0, duration_sec + 1.0))
+    dur = 16.0 if duration_sec >= 8.0 else max(4.0, duration_sec + 1.0)
     n_samples = int(sr * dur)
     t = np.linspace(0.0, dur, n_samples, endpoint=False, dtype=np.float32)
+    left = np.zeros(n_samples, dtype=np.float32)
+    right = np.zeros(n_samples, dtype=np.float32)
 
-    # Warm D-major-9th / F#m7 gentle anime chord progression (slowly breathing)
-    chord_freqs = (146.83, 220.00, 293.66, 369.99, 440.00, 554.37)
-    pad = np.zeros(n_samples, dtype=np.float32)
-    for i, freq in enumerate(chord_freqs):
-        lfo = 0.65 + 0.35 * np.sin(2.0 * np.pi * (0.09 + i * 0.031) * t + i * 1.1)
-        amp = 0.14 / (1.0 + i * 0.35)
-        pad += amp * lfo * np.sin(2.0 * np.pi * freq * t)
+    if mood == "shonen_action":
+        # Heroic Em -> C -> D -> Bm anime progression (4s per chord) with subtle driving pulse
+        chords = [
+            (82.41, 164.81, 246.94, 329.63, 392.00),
+            (65.41, 130.81, 196.00, 261.63, 329.63),
+            (73.42, 146.83, 220.00, 293.66, 369.99),
+            (61.74, 123.47, 185.00, 246.94, 369.99),
+        ]
+        seg_len = n_samples // len(chords)
+        for ci, notes in enumerate(chords):
+            s0 = ci * seg_len
+            s1 = n_samples if ci == len(chords) - 1 else (ci + 1) * seg_len
+            tt = t[s0:s1] - t[s0]
+            env = np.maximum(0.0, np.sin(np.pi * np.clip(tt / max(tt[-1], 0.1), 0.0, 1.0))) ** 0.35
+            pulse = 0.72 + 0.28 * np.sin(2.0 * np.pi * 2.0 * tt) ** 2
+            seg = np.zeros(s1 - s0, dtype=np.float32)
+            for ni, f in enumerate(notes):
+                amp = 0.22 / (1.0 + ni * 0.45)
+                seg += amp * (np.sin(2.0 * np.pi * f * tt) + 0.25 * np.sin(4.0 * np.pi * f * tt))
+            seg *= env * pulse
+            left[s0:s1] += seg
+            right[s0:s1] += np.roll(seg, int(sr * 0.009))
+    elif mood == "emotional_piano":
+        # Lush Cmaj9 -> Am7 -> Fmaj7 -> G6 warm arpeggiated electric piano + soft pad
+        chords = [
+            (130.81, 196.00, 246.94, 293.66, 329.63),
+            (110.00, 164.81, 196.00, 261.63, 329.63),
+            (87.31, 130.81, 174.61, 220.00, 329.63),
+            (98.00, 146.83, 196.00, 246.94, 329.63),
+        ]
+        seg_len = n_samples // len(chords)
+        for ci, notes in enumerate(chords):
+            s0 = ci * seg_len
+            s1 = n_samples if ci == len(chords) - 1 else (ci + 1) * seg_len
+            tt = t[s0:s1] - t[s0]
+            seg_l = np.zeros(s1 - s0, dtype=np.float32)
+            seg_r = np.zeros(s1 - s0, dtype=np.float32)
+            for ni, f in enumerate(notes):
+                # Soft pad foundation
+                pad_env = np.maximum(0.0, np.sin(np.pi * np.clip(tt / max(tt[-1], 0.1), 0.0, 1.0))) ** 0.5
+                tone = 0.08 * pad_env * np.sin(2.0 * np.pi * f * tt)
+                seg_l += tone
+                seg_r += tone
+                # Gentle staggered piano pluck
+                onset = ni * 0.45
+                rel_t = np.maximum(0.0, tt - onset)
+                active = (tt >= onset).astype(np.float32)
+                pluck = active * np.minimum(1.0, rel_t / 0.015) * np.exp(-1.35 * rel_t)
+                note_sig = 0.16 * pluck * (np.sin(2.0 * np.pi * f * 2.0 * rel_t) + 0.2 * np.sin(4.0 * np.pi * f * 2.0 * rel_t))
+                pan = 0.35 + 0.3 * (ni / max(len(notes) - 1, 1))
+                seg_l += note_sig * (1.0 - pan)
+                seg_r += note_sig * pan
+            left[s0:s1] += seg_l
+            right[s0:s1] += seg_r
+    else:
+        # dark_fantasy: brooding Dm -> Bb -> Gm -> A7sus4 cello & dark strings
+        chords = [
+            (73.42, 146.83, 220.00, 261.63, 349.23),
+            (58.27, 116.54, 174.61, 233.08, 293.66),
+            (49.00, 98.00, 146.83, 233.08, 293.66),
+            (55.00, 110.00, 164.81, 220.00, 277.18),
+        ]
+        seg_len = n_samples // len(chords)
+        for ci, notes in enumerate(chords):
+            s0 = ci * seg_len
+            s1 = n_samples if ci == len(chords) - 1 else (ci + 1) * seg_len
+            tt = t[s0:s1] - t[s0]
+            env = np.maximum(0.0, np.sin(np.pi * np.clip(tt / max(tt[-1], 0.1), 0.0, 1.0))) ** 0.45
+            seg = np.zeros(s1 - s0, dtype=np.float32)
+            for ni, f in enumerate(notes):
+                lfo = 0.72 + 0.28 * np.sin(2.0 * np.pi * (0.14 + ni * 0.04) * tt + ni)
+                amp = 0.20 / (1.0 + ni * 0.4)
+                seg += amp * lfo * (np.sin(2.0 * np.pi * f * tt) + 0.18 * np.sin(3.0 * np.pi * f * tt))
+            seg *= env
+            left[s0:s1] += seg
+            right[s0:s1] += np.roll(seg, int(sr * 0.015))
 
-    fade_in = min(int(sr * 1.2), n_samples // 3)
-    fade_out = min(int(sr * 1.5), n_samples // 3)
-    if fade_in > 0:
-        pad[:fade_in] *= np.linspace(0.0, 1.0, fade_in, dtype=np.float32)
-    if fade_out > 0:
-        pad[-fade_out:] *= np.linspace(1.0, 0.0, fade_out, dtype=np.float32)
+    fade = min(int(sr * 0.8), n_samples // 4)
+    if fade > 0:
+        ramp_in = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        ramp_out = np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        left[:fade] *= ramp_in
+        right[:fade] *= ramp_in
+        left[-fade:] *= ramp_out
+        right[-fade:] *= ramp_out
 
-    peak = float(np.max(np.abs(pad))) or 1.0
-    pad = (pad / peak) * 0.35
-
-    shift = int(sr * 0.012)
-    right = np.roll(pad, shift)
-    stereo = np.stack([pad, right], axis=1)
+    peak = max(float(np.max(np.abs(left))), float(np.max(np.abs(right))), 1e-6)
+    left = (left / peak) * 0.36
+    right = (right / peak) * 0.36
+    stereo = np.stack([left, right], axis=1)
     pcm = np.clip(stereo * 32767.0, -32768, 32767).astype(np.int16)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,10 +520,10 @@ def render_episode(
 ) -> dict[str, Path]:
     """
     Full 2D Anime Episode Renderer:
-    1. Synthesizes multi-character voice audio per shot & computes exact timeline.
-    2. Applies 2D anime cel-shading + VFX to each panel.
-    3. Renders animated FFmpeg shot clips with camera motion, transitions & subtitle overlays.
-    4. Concatenates shots, mixes BGM, and masters to YouTube-spec MP4 (-14 LUFS AAC, H.264).
+    1. Synthesizes/loads cached lossless WAV voice audio per shot & computes exact timeline.
+    2. Renders styled 2D anime shot clips in parallel on Apple Silicon (up to 4 workers).
+    3. Concatenates shots (lossless PCM), mixes chosen mood/custom BGM (or voices-only),
+       and masters to YouTube-spec MP4 (two-pass -14 LUFS, Apple AAC 256k, H.264).
     """
     if not episode.shots:
         raise ValueError("Cannot render an episode with zero panels.")
@@ -443,16 +538,16 @@ def render_episode(
     if progress_cb:
         progress_cb(5, "Synthesizing character dialogue voices...")
 
-    shot_clips: list[Path] = []
+    # Phase 1: Prepare voice tracks (cached lossless WAV), SFX, and exact shot timeline
+    shot_jobs: list[dict] = []
     timeline_entries: list[tuple[Shot, float, float]] = []
     cursor_sec = 0.0
 
     for idx, shot in enumerate(episode.shots):
-        pct = 10 + int((idx / max(total_shots, 1)) * 65)
         if progress_cb:
-            progress_cb(pct, f"Rendering shot {idx + 1}/{total_shots} ({shot.camera_move})...")
+            pct = 5 + int((idx / max(total_shots, 1)) * 20)
+            progress_cb(pct, f"Preparing voice {idx + 1}/{total_shots}...")
 
-        # 1. Scene mood, natural neural voice track & procedural anime SFX
         scene_mood = detect_scene_mood(
             shot.dialogue,
             shot.voice_preset,
@@ -480,8 +575,26 @@ def render_episode(
 
         timeline_entries.append((shot, cursor_sec, cursor_sec + effective_duration))
         cursor_sec += effective_duration
+        shot_jobs.append(
+            {
+                "idx": idx,
+                "shot": shot,
+                "scene_mood": scene_mood,
+                "voice_path": voice_path,
+                "sfx_path": sfx_path,
+                "effective_duration": effective_duration,
+            }
+        )
 
-        # 2. Styled 2D anime frame
+    # Phase 2: Parallel 2D anime styling & FFmpeg shot rendering on Apple Silicon
+    def _render_single_shot(job: dict) -> tuple[int, Path]:
+        idx: int = job["idx"]
+        shot: Shot = job["shot"]
+        scene_mood = job["scene_mood"]
+        voice_path: Optional[Path] = job["voice_path"]
+        sfx_path: Optional[Path] = job["sfx_path"]
+        effective_duration: float = job["effective_duration"]
+
         panel_src = panels_dir / shot.image_filename
         styled_frame = work_dir / f"styled_{idx:04d}.png"
         prepare_styled_frame(
@@ -493,7 +606,6 @@ def render_episode(
             shot.vfx,
         )
 
-        # 3. Animate shot clip via FFmpeg (+ libass-free Pillow subtitle overlay)
         frames = max(int(round(effective_duration * fps)), fps)
         zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
 
@@ -583,7 +695,7 @@ def render_episode(
         )
 
         res = subprocess.run(cmd, capture_output=True, text=True)
-        # Immediately free temporary per-shot frames/audio so 1-2 GB manhwa renders stay low-disk
+        # Immediately free temporary per-shot frames/audio so large manhwa renders stay low-disk
         styled_frame.unlink(missing_ok=True)
         if sub_png:
             sub_png.unlink(missing_ok=True)
@@ -593,7 +705,22 @@ def render_episode(
             sfx_path.unlink(missing_ok=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg shot render failed: {res.stderr[-500:]}")
-        shot_clips.append(clip_path)
+        return idx, clip_path
+
+    max_workers = min(4, max(1, (os.cpu_count() or 4) // 2), total_shots)
+    rendered_by_idx: dict[int, Path] = {}
+    completed = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_render_single_shot, job) for job in shot_jobs]
+        for fut in as_completed(futures):
+            idx, clip_path = fut.result()
+            rendered_by_idx[idx] = clip_path
+            completed += 1
+            if progress_cb:
+                pct = 25 + int((completed / max(total_shots, 1)) * 53)
+                progress_cb(pct, f"Rendered {completed}/{total_shots} shots ({max_workers}x parallel)...")
+
+    shot_clips = [rendered_by_idx[i] for i in range(total_shots)]
 
     # 4. Subtitles (.SRT + .ASS)
     if progress_cb:
@@ -632,22 +759,36 @@ def render_episode(
         capture_output=True,
     )
 
-    # 6. Final YouTube master pass (smooth BGM ducking + two-pass -14 LUFS + single Apple AAC 256k encode)
+    # 6. Final YouTube master pass (chosen mood/custom BGM or voices-only + 2-pass -14 LUFS + Apple AAC 256k)
     final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
-    bgm_path = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
+    bgm_vol = max(0.0, min(episode.bgm_volume, 0.8))
+    bgm_path: Optional[Path] = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
     has_custom_bgm = bool(bgm_path and bgm_path.exists())
     if not has_custom_bgm:
-        bgm_path = _generate_default_ambient_bgm(cursor_sec, work_dir / "default_ambient_bgm.wav")
-        bgm_vol = 0.16
-    else:
-        bgm_vol = max(0.02, min(episode.bgm_volume, 0.8))
+        if bgm_vol <= 0.005:
+            bgm_path = None
+        else:
+            bgm_path = _generate_mood_bgm(
+                episode.bgm_mood,
+                episode.anime_style,
+                cursor_sec,
+                work_dir / "mood_bgm.wav",
+            )
+    elif bgm_vol <= 0.005:
+        bgm_path = None
 
-    mix_prefix = (
-        f"[0:a]asplit=2[vox_mix][vox_sc];"
-        f"[1:a]volume={bgm_vol:.2f}[bgm_raw];"
-        f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.025:ratio=3.2:attack=25:release=450[bgm_ducked];"
-        f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:normalize=0"
-    )
+    use_bgm = bool(bgm_path and bgm_path.exists())
+    if use_bgm:
+        input_args = ["-i", str(raw_concat), "-stream_loop", "-1", "-i", str(bgm_path)]
+        mix_prefix = (
+            f"[0:a]asplit=2[vox_mix][vox_sc];"
+            f"[1:a]volume={bgm_vol:.2f}[bgm_raw];"
+            f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.025:ratio=3.2:attack=25:release=450[bgm_ducked];"
+            f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:normalize=0"
+        )
+    else:
+        input_args = ["-i", str(raw_concat)]
+        mix_prefix = "[0:a]anull"
 
     # Pass 1: Measure exact integrated loudness & true peak so Pass 2 applies linear gain with zero pumping
     loudnorm_filter = "loudnorm=I=-14:TP=-1.5:LRA=11"
@@ -655,12 +796,7 @@ def render_episode(
         [
             "ffmpeg",
             "-y",
-            "-i",
-            str(raw_concat),
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(bgm_path),
+            *input_args,
             "-filter_complex",
             f"{mix_prefix},loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json[aout]",
             "-map",
@@ -696,12 +832,7 @@ def render_episode(
         cmd = [
             "ffmpeg",
             "-y",
-            "-i",
-            str(raw_concat),
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(bgm_path),
+            *input_args,
             "-filter_complex",
             f"{mix_prefix},{loudnorm_filter},aresample=48000[aout]",
             "-map",

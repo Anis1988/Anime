@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Plus, RefreshCw, ScanText, Users, Volume2, X } from "lucide-react";
 import { api } from "../api";
 import type {
+  BgmMood,
   CameraMove,
   Episode,
   Shot,
@@ -427,6 +428,59 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
               <option value="anime_clean">Anime Clean (No BG)</option>
               <option value="retro_gold">Retro Gold (No BG)</option>
             </select>
+          )}
+        </div>
+
+        {/* 5. Background Music Mood & Volume */}
+        <div className="border-t pt-3">
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="text-[11px] font-semibold text-studio-ink">Background Music</label>
+            {episode.bgm_filename && (
+              <button
+                type="button"
+                onClick={() => onUpdateEpisode({ bgm_filename: null })}
+                className="text-[10px] text-red-400 hover:underline"
+                title="Remove custom uploaded BGM and use built-in mood music"
+              >
+                Clear custom
+              </button>
+            )}
+          </div>
+
+          {episode.bgm_filename ? (
+            <div className="mb-2 truncate rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-muted">
+              Custom: <span className="text-studio-ink">{episode.bgm_filename}</span>
+            </div>
+          ) : (
+            <select
+              value={episode.bgm_mood ?? "auto"}
+              onChange={(e) => onUpdateEpisode({ bgm_mood: e.target.value as BgmMood })}
+              className="mb-2 w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+            >
+              <option value="auto">Auto (Match Anime Style)</option>
+              <option value="shonen_action">Shonen Action Pulse</option>
+              <option value="dark_fantasy">Dark Fantasy Strings</option>
+              <option value="emotional_piano">Emotional Piano</option>
+              <option value="none">Off (Voices &amp; SFX Only)</option>
+            </select>
+          )}
+
+          {(episode.bgm_filename || (episode.bgm_mood ?? "auto") !== "none") && (
+            <div>
+              <div className="mb-0.5 flex items-center justify-between text-[10px] text-studio-muted">
+                <span>Music Volume</span>
+                <span>{Math.round((episode.bgm_volume ?? 0.18) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={0.6}
+                step={0.02}
+                value={episode.bgm_volume ?? 0.18}
+                onChange={(e) => onUpdateEpisode({ bgm_volume: Number(e.target.value) })}
+                className="w-full accent-studio-cobalt"
+              />
+            </div>
           )}
         </div>
       </div>
