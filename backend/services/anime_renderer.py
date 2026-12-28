@@ -1,11 +1,33 @@
 from __future__ import annotations
 
+import json
 import math
+import re
 import subprocess
 import textwrap
 import wave
 from pathlib import Path
 from typing import Callable, Optional
+
+_AAC_ENCODER_CACHE: Optional[str] = None
+
+
+def _select_aac_encoder() -> str:
+    """Prefer macOS Apple AudioToolbox AAC (aac_at) for broadcast-grade YouTube audio."""
+    global _AAC_ENCODER_CACHE
+    if _AAC_ENCODER_CACHE is not None:
+        return _AAC_ENCODER_CACHE
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        _AAC_ENCODER_CACHE = "aac_at" if "aac_at" in res.stdout else "aac"
+    except OSError:
+        _AAC_ENCODER_CACHE = "aac"
+    return _AAC_ENCODER_CACHE
 
 import cv2
 import numpy as np
@@ -439,7 +461,7 @@ def render_episode(
         )
         voice_path: Optional[Path] = None
         if shot.dialogue.strip():
-            voice_out = work_dir / f"voice_{idx:04d}.mp3"
+            voice_out = work_dir / f"voice_{idx:04d}.wav"
             voice_path = synthesize_sync(
                 shot.dialogue,
                 shot.voice_preset,
@@ -496,7 +518,8 @@ def render_episode(
             )
 
         vf_core = ",".join(vfilters)
-        clip_path = work_dir / f"clip_{idx:04d}.mp4"
+        # Use .mov + lossless pcm_s16le so per-shot clips have ZERO lossy audio re-encoding
+        clip_path = work_dir / f"clip_{idx:04d}.mov"
 
         cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
         has_voice = bool(voice_path and voice_path.exists())
@@ -550,9 +573,7 @@ def render_episode(
                 "-crf",
                 "17",
                 "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "192k",
+                "pcm_s16le",
                 "-ar",
                 "48000",
                 "-ac",
@@ -583,16 +604,16 @@ def render_episode(
     ass_path = work_dir / f"{ep_slug}_subtitles.ass"
     build_subtitles(timeline_entries, srt_path, ass_path, target_w, target_h)
 
-    # 5. Concat all shots
+    # 5. Concat all shots (lossless PCM audio preserved)
     if progress_cb:
-        progress_cb(86, "Assembling episode timeline & mastering YouTube audio...")
+        progress_cb(86, "Assembling episode timeline & mastering broadcast audio...")
 
     concat_list = work_dir / "concat.txt"
     concat_list.write_text(
         "\n".join(f"file '{clip.resolve()}'" for clip in shot_clips),
         encoding="utf-8",
     )
-    raw_concat = work_dir / "raw_concat.mp4"
+    raw_concat = work_dir / "raw_concat.mov"
     subprocess.run(
         [
             "ffmpeg",
@@ -611,7 +632,7 @@ def render_episode(
         capture_output=True,
     )
 
-    # 6. Final YouTube master pass (BGM mix + -14 LUFS loudness + faststart)
+    # 6. Final YouTube master pass (smooth BGM ducking + two-pass -14 LUFS + single Apple AAC 256k encode)
     final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
     bgm_path = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
     has_custom_bgm = bool(bgm_path and bgm_path.exists())
@@ -621,36 +642,83 @@ def render_episode(
     else:
         bgm_vol = max(0.02, min(episode.bgm_volume, 0.8))
 
-    cmd = ["ffmpeg", "-y", "-i", str(raw_concat), "-stream_loop", "-1", "-i", str(bgm_path)]
-    af_fc = (
+    mix_prefix = (
         f"[0:a]asplit=2[vox_mix][vox_sc];"
         f"[1:a]volume={bgm_vol:.2f}[bgm_raw];"
-        f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.02:ratio=5:attack=18:release=260[bgm_ducked];"
-        f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:normalize=0,"
-        f"loudnorm=I=-14:TP=-1.5:LRA=11[aout]"
+        f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.025:ratio=3.2:attack=25:release=450[bgm_ducked];"
+        f"[vox_mix][bgm_ducked]amix=inputs=2:duration=first:normalize=0"
     )
 
-    cmd.extend(
+    # Pass 1: Measure exact integrated loudness & true peak so Pass 2 applies linear gain with zero pumping
+    loudnorm_filter = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    pass1 = subprocess.run(
         [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_concat),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(bgm_path),
             "-filter_complex",
-            af_fc,
-            "-map",
-            "0:v",
+            f"{mix_prefix},loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json[aout]",
             "-map",
             "[aout]",
-            "-c:v",
-            "copy",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            str(final_mp4),
-        ]
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
     )
+    if pass1.returncode == 0:
+        m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", pass1.stderr, re.DOTALL)
+        if m:
+            try:
+                stats = json.loads(m.group(0))
+                if stats.get("input_i") not in (None, "-inf", "inf"):
+                    loudnorm_filter = (
+                        f"loudnorm=I=-14:TP=-1.5:LRA=11:linear=true"
+                        f":measured_I={stats['input_i']}"
+                        f":measured_TP={stats['input_tp']}"
+                        f":measured_LRA={stats['input_lra']}"
+                        f":measured_thresh={stats['input_thresh']}"
+                        f":offset={stats['target_offset']}"
+                    )
+            except (ValueError, KeyError):
+                pass
+
+    aac_encoder = _select_aac_encoder()
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(raw_concat),
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(bgm_path),
+        "-filter_complex",
+        f"{mix_prefix},{loudnorm_filter}[aout]",
+        "-map",
+        "0:v",
+        "-map",
+        "[aout]",
+        "-c:v",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        aac_encoder,
+        "-b:a",
+        "256k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        str(final_mp4),
+    ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg master pass failed: {res.stderr[-500:]}")

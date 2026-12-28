@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,8 @@ QWEN3_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_voicedesign_8bit"
 KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
+VOICE_CACHE_DIR = BACKEND_ROOT / "storage" / "voice_cache"
+VOICE_CACHE_VERSION = "v2_studio_clean"
 
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
@@ -509,6 +512,38 @@ def normalize_dialogue_for_speech(text: str) -> tuple[str, float]:
     return cleaned.strip(), speed_delta
 
 
+def _audio_encode_args(out_path: Path) -> list[str]:
+    """Use lossless 48 kHz stereo PCM for .wav intermediates, 192k MP3 for browser previews."""
+    if out_path.suffix.lower() == ".wav":
+        return ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+    return ["-c:a", "libmp3lame", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+
+
+def _export_cached_audio(cache_wav: Path, output_path: Path) -> Path:
+    """Materialize a cached lossless WAV into the requested destination (.wav copy or .mp3)."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.suffix.lower() == ".wav":
+        if cache_wav != output_path:
+            shutil.copyfile(cache_wav, output_path)
+        return output_path
+    if shutil.which("ffmpeg"):
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(cache_wav),
+                *_audio_encode_args(output_path),
+                str(output_path),
+            ],
+            capture_output=True,
+        )
+        if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1024:
+            return output_path
+    shutil.copyfile(cache_wav, output_path)
+    return output_path
+
+
 def _master_voice_clip(
     raw_audio: Path,
     mastered_out: Path,
@@ -516,141 +551,85 @@ def _master_voice_clip(
     mood: SceneMood,
 ) -> Path:
     """
-    Apply cinematic anime-dub studio vocal mastering via FFmpeg:
-    - For `monster`: dual-layer demonic pitch shift + sub-octave growl + cavern reverb
-      + sub-bass boost (terrifying anime monster voice with clear intelligibility).
-    - For `rival`: commanding dark presence + subtle throne-hall reverb.
-    - For human voices (`female`, `male`, `little_girl`, `little_boy`, etc.): warm studio
-      booth presence, de-essing, and dynamic smoothness so voices never sound robotic.
+    Apply studio-clean anime-dub vocal mastering via FFmpeg:
+    - Trims leading/trailing dead air & adds 15ms de-click fade-in for crisp anime dub pacing.
+    - Keeps human voices studio-dry (no artificial metallic echo) with gentle EQ, de-essing,
+      and smooth dynamics.
+    - Applies dual-layer demonic pitch + cavern reverb FX strictly on `monster` (and subtle
+      dark air on `rival`).
+    - Outputs lossless 48 kHz PCM WAV when `mastered_out` is `.wav` (zero generation loss).
     """
     if not shutil.which("ffmpeg"):
         if raw_audio != mastered_out:
             shutil.copyfile(raw_audio, mastered_out)
         return mastered_out
 
+    trim_and_declick = (
+        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB:detection=peak,"
+        "areverse,"
+        "silenceremove=start_periods=1:start_duration=0.02:start_threshold=-45dB:detection=peak,"
+        "areverse,"
+        "afade=t=in:st=0:d=0.015,"
+        "apad=pad_dur=0.04"
+    )
+    enc = _audio_encode_args(mastered_out)
+
     if voice_preset == "monster" or mood == "monster":
         # Dual-layer cinematic anime monster / demon voice FX
         fc = (
-            "[0:a]aresample=48000,asplit=2[m1][m2];"
-            # Core deep monstrous growl (pitch -24%, tempo restored cleanly)
+            f"[0:a]aresample=48000,{trim_and_declick},asplit=2[m1][m2];"
             "[m1]asetrate=48000*0.76,aresample=48000,atempo=1.315,"
-            "equalizer=f=110:t=q:w=1.1:g=6,equalizer=f=2400:t=q:w=1.3:g=3[core];"
-            # Sub-octave demonic undertone layered quietly beneath
+            "equalizer=f=110:t=q:w=1.1:g=5.5,equalizer=f=2400:t=q:w=1.3:g=2.5[core];"
             "[m2]asetrate=48000*0.58,aresample=48000,atempo=1.724,"
-            "lowpass=f=320,volume=0.42[sub];"
+            "lowpass=f=320,volume=0.40[sub];"
             "[core][sub]amix=inputs=2:normalize=0,"
-            "aecho=0.85:0.75:45|95:0.32|0.18,"
-            "acompressor=threshold=-18dB:ratio=3:attack=10:release=110:makeup=3,"
+            "aecho=0.85:0.75:45|95:0.30|0.16,"
+            "acompressor=threshold=-18dB:ratio=2.8:attack=10:release=120:makeup=2.5,"
             "alimiter=limit=0.95[aout]"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_audio),
-            "-filter_complex",
-            fc,
-            "-map",
-            "[aout]",
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            str(mastered_out),
-        ]
+        cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-filter_complex", fc, "-map", "[aout]", *enc, str(mastered_out)]
     elif voice_preset == "rival":
-        # Deep dramatic villain with subtle dark hall air
+        # Deep dramatic villain with clean dark presence and very subtle hall air
         af = (
-            "highpass=f=75,"
-            "equalizer=f=180:t=q:w=1.2:g=3.0,"
-            "equalizer=f=2800:t=q:w=1.4:g=2.2,"
-            "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
-            "aecho=0.9:0.85:32:0.12,"
-            "acompressor=threshold=-20dB:ratio=2.5:attack=14:release=120:makeup=2.2,"
+            f"{trim_and_declick},"
+            "highpass=f=70,"
+            "equalizer=f=165:t=q:w=1.2:g=2.4,"
+            "equalizer=f=2800:t=q:w=1.4:g=1.8,"
+            "equalizer=f=7200:t=q:w=1.5:g=-1.6,"
+            "aecho=0.92:0.88:28:0.08,"
+            "acompressor=threshold=-20dB:ratio=2.2:attack=14:release=130:makeup=1.8,"
             "alimiter=limit=0.95"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_audio),
-            "-af",
-            af,
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            str(mastered_out),
-        ]
+        cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
     elif voice_preset in ("male", "male_deep", "male_calm", "protagonist", "mentor", "narrator"):
-        # Deep masculine manga/anime hero dubbing-booth mastering (rich chest weight + heroic punch)
-        presence_gain = 2.8 if mood == "battle" else 2.2
-        chest_gain = 4.0 if voice_preset in ("mentor", "male_deep") else 3.2
+        # Studio-dry masculine anime dubbing-booth mastering (rich chest + crisp clarity, zero echo)
+        presence_gain = 2.2 if mood == "battle" else 1.6
+        chest_gain = 3.0 if voice_preset in ("mentor", "male_deep") else 2.2
         af = (
+            f"{trim_and_declick},"
             "highpass=f=65,"
             f"equalizer=f=135:t=q:w=1.1:g={chest_gain:.1f},"
-            "equalizer=f=280:t=q:w=1.2:g=1.2,"
+            "equalizer=f=280:t=q:w=1.2:g=0.8,"
             f"equalizer=f=2900:t=q:w=1.3:g={presence_gain:.1f},"
-            "equalizer=f=7500:t=q:w=1.5:g=-1.5,"
-            "aecho=0.92:0.88:18:0.06,"
-            "acompressor=threshold=-19dB:ratio=2.6:attack=12:release=110:makeup=2.4,"
+            "equalizer=f=7200:t=q:w=1.5:g=-1.6,"
+            "acompressor=threshold=-20dB:ratio=2.1:attack=14:release=130:makeup=1.8,"
             "alimiter=limit=0.95"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_audio),
-            "-af",
-            af,
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            str(mastered_out),
-        ]
+        cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
     else:
-        # Warm human anime dubbing-booth vocal mastering (scene-tuned)
-        presence_gain = 2.6 if mood == "battle" else 1.8
-        warmth_gain = 2.0 if mood == "emotional" else 1.4
+        # Studio-dry warm female / youth anime dubbing-booth mastering (zero echo)
+        presence_gain = 2.0 if mood == "battle" else 1.4
+        warmth_gain = 1.6 if mood == "emotional" else 1.1
         af = (
+            f"{trim_and_declick},"
             "highpass=f=85,"
             f"equalizer=f=240:t=q:w=1.2:g={warmth_gain:.1f},"
             f"equalizer=f=3100:t=q:w=1.4:g={presence_gain:.1f},"
-            "equalizer=f=7600:t=q:w=1.5:g=-1.4,"
-            "aecho=0.92:0.88:18:0.05,"
-            "acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120:makeup=2,"
+            "equalizer=f=7400:t=q:w=1.5:g=-1.6,"
+            "acompressor=threshold=-20dB:ratio=2.0:attack=15:release=135:makeup=1.6,"
             "alimiter=limit=0.95"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(raw_audio),
-            "-af",
-            af,
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            str(mastered_out),
-        ]
+        cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
 
     res = subprocess.run(cmd, capture_output=True)
     if res.returncode == 0 and mastered_out.exists() and mastered_out.stat().st_size > 1024:
@@ -996,14 +975,12 @@ def strip_voice_tags_for_display(text: str) -> str:
     return " ".join(out_lines)
 
 
-def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: float = 0.22) -> Optional[Path]:
+def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: float = 0.18) -> Optional[Path]:
     """Concatenate multi-character voice turns with a crisp natural breath pause between speakers."""
     if not turn_paths:
         return None
     if len(turn_paths) == 1:
-        if turn_paths[0] != output_path:
-            shutil.copyfile(turn_paths[0], output_path)
-        return output_path
+        return _export_cached_audio(turn_paths[0], output_path)
     if not shutil.which("ffmpeg"):
         shutil.copyfile(turn_paths[0], output_path)
         return output_path
@@ -1027,14 +1004,7 @@ def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: flo
             fc,
             "-map",
             "[aout]",
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
+            *_audio_encode_args(output_path),
             str(output_path),
         ]
     )
@@ -1076,7 +1046,8 @@ async def synthesize_speech(
     turn_files: list[Path] = []
     try:
         for idx, (turn_preset, turn_text) in enumerate(turns):
-            turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.mp3")
+            # Keep per-turn intermediates lossless WAV so stitching has zero generation loss
+            turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.wav")
             res = await _synthesize_single_turn(
                 turn_text,
                 turn_preset,
@@ -1110,6 +1081,25 @@ async def _synthesize_single_turn(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = VOICE_MAP.get(voice_preset, VOICE_MAP["narrator"])
 
+    # Persistent lossless WAV voice cache: skips TTS & saves API credits on unchanged panels
+    VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.sha256(
+        f"{VOICE_CACHE_VERSION}|{voice_engine}|{voice_preset}|{mood}|{spoken_text}".encode("utf-8")
+    ).hexdigest()[:24]
+    cache_wav = VOICE_CACHE_DIR / f"{cache_key}.wav"
+    if cache_wav.exists() and cache_wav.stat().st_size > 4096:
+        return _export_cached_audio(cache_wav, output_path)
+
+    def _finalize_cached(raw_file: Path) -> Optional[Path]:
+        tmp_wav = cache_wav.with_suffix(".tmp.wav")
+        _master_voice_clip(raw_file, tmp_wav, voice_preset, mood)
+        raw_file.unlink(missing_ok=True)
+        if tmp_wav.exists() and tmp_wav.stat().st_size > 4096:
+            tmp_wav.replace(cache_wav)
+            return _export_cached_audio(cache_wav, output_path)
+        tmp_wav.unlink(missing_ok=True)
+        return None
+
     # Compute natural scene-aware speed
     base_speed = float(cfg.get("kokoro_speed", "1.0"))
     mood_delta = 0.0
@@ -1136,10 +1126,9 @@ async def _synthesize_single_turn(
             gem_wav,
         )
         if ok:
-            _master_voice_clip(gem_wav, output_path, voice_preset, mood)
-            gem_wav.unlink(missing_ok=True)
-            if output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            done = _finalize_cached(gem_wav)
+            if done:
+                return done
         gem_wav.unlink(missing_ok=True)
 
     # 0b. Optional Cloud Studio: ElevenLabs (auto-falls back to Qwen3 if key missing/error)
@@ -1153,10 +1142,9 @@ async def _synthesize_single_turn(
             el_mp3,
         )
         if ok:
-            _master_voice_clip(el_mp3, output_path, voice_preset, mood)
-            el_mp3.unlink(missing_ok=True)
-            if output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            done = _finalize_cached(el_mp3)
+            if done:
+                return done
         el_mp3.unlink(missing_ok=True)
 
     # 1. Primary: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
@@ -1171,10 +1159,9 @@ async def _synthesize_single_turn(
             0.85 if mood in ("battle", "monster") else 0.78,
         )
         if ok:
-            _master_voice_clip(qwen_wav, output_path, voice_preset, mood)
-            qwen_wav.unlink(missing_ok=True)
-            if output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            done = _finalize_cached(qwen_wav)
+            if done:
+                return done
         qwen_wav.unlink(missing_ok=True)
 
     # 2. Secondary: Local Kokoro-82M Neural Voice Acting (fast CPU fallback)
@@ -1189,22 +1176,20 @@ async def _synthesize_single_turn(
             raw_wav,
         )
         if ok:
-            _master_voice_clip(raw_wav, output_path, voice_preset, mood)
-            raw_wav.unlink(missing_ok=True)
-            if output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            done = _finalize_cached(raw_wav)
+            if done:
+                return done
         raw_wav.unlink(missing_ok=True)
 
-    # 2. Fallback: Verified Edge-TTS Neural voices
+    # 3. Fallback: Verified Edge-TTS Neural voices
     raw_mp3 = output_path.with_suffix(".raw.mp3")
     rate_pct = int(round((final_speed - 1.0) * 100))
     rate_str = f"{max(-15, min(15, rate_pct)):+d}%"
     for voice_name in (cfg["edge_voice"], cfg.get("fallback_voice", "en-US-JennyNeural")):
         if await _try_edge_tts(spoken_text, voice_name, rate_str, raw_mp3):
-            _master_voice_clip(raw_mp3, output_path, voice_preset, mood)
-            raw_mp3.unlink(missing_ok=True)
-            if output_path.exists() and output_path.stat().st_size > 1024:
-                return output_path
+            done = _finalize_cached(raw_mp3)
+            if done:
+                return done
     raw_mp3.unlink(missing_ok=True)
 
     return None
