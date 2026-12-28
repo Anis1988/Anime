@@ -18,6 +18,7 @@ from services.voice_engine import (
     build_subtitles,
     detect_scene_mood,
     probe_audio_duration,
+    strip_voice_tags_for_display,
     synthesize_sync,
 )
 
@@ -266,13 +267,8 @@ def render_subtitle_overlay_png(
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Strip optional inline [emotion] cues and Chapter/Scene headers before burning into video
-    clean_dialogue = re.sub(
-        r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic|monster)\]\s*",
-        "",
-        dialogue.strip(),
-        flags=re.IGNORECASE,
-    ).strip()
+    # Strip inline [preset]/[emotion] tags and Chapter/Scene headers before burning into video
+    clean_dialogue = strip_voice_tags_for_display(dialogue)
     clean_dialogue = strip_scene_headers_from_text(clean_dialogue)
     if not clean_dialogue:
         out_path.parent.mkdir(parents=True, exist_ok=True)

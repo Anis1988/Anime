@@ -681,11 +681,11 @@ GEMINI_VOICE_MAP: dict[VoicePresetId, str] = {
 ELEVENLABS_VOICE_MAP: dict[VoicePresetId, str] = {
     "male": "pNInz6obpgDQGcFmaJgB",        # Adam (deep masculine baritone)
     "protagonist": "TxGEqnHWrfWFTfGW9XjX", # Josh (deep resonant shonen hero)
-    "mentor": "VR6AewLTigWG4xSOukaG",      # Arnold (gruff veteran elder)
+    "mentor": "2EiwWnXFnvU5JabPnv8n",      # Clyde (deep raspy war-veteran elder)
     "rival": "onwK4e9ZLuTAKqWW03F9",       # Daniel (commanding aristocratic villain)
-    "monster": "VR6AewLTigWG4xSOukaG",     # Arnold -> dual-layer demonic monster FX
+    "monster": "2EiwWnXFnvU5JabPnv8n",     # Clyde raspy base -> dual-layer demonic monster FX
     "narrator": "pNInz6obpgDQGcFmaJgB",    # Adam (deep cinematic storyteller)
-    "female": "EXAVITQu4vr4xnSDxMaL",      # Bella / Sarah (natural expressive woman)
+    "female": "EXAVITQu4vr4xnSDxMaL",      # Sarah / Bella (natural expressive woman)
     "female_lead": "21m00Tcm4TlvDq8ikWAM", # Rachel (expressive anime heroine)
     "little_girl": "jBpfuIE2acCO8z3wKNLl", # Gigi (bright childlike)
     "little_boy": "TX3LPaxmHKxFdv7VOQHJ",  # Liam (youthful boy)
@@ -881,6 +881,106 @@ async def _try_edge_tts(text: str, voice: str, rate_str: str, raw_out: Path) -> 
     return False
 
 
+_PRESET_TURN_RE = re.compile(
+    r"^\s*\[(female_lead|female|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def parse_dialogue_turns(
+    text: str,
+    default_preset: VoicePresetId,
+) -> list[tuple[VoicePresetId, str]]:
+    """
+    Parse optional multi-speaker lines formatted as `[preset] dialogue` so panels with
+    multiple speaking characters (e.g. an old man + a woman + a monster) synthesize
+    each bubble with its exact matching voice across ALL engines.
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    has_preset_tags = any(_PRESET_TURN_RE.match(ln) for ln in lines)
+    if not has_preset_tags:
+        return [(default_preset, text.strip())]
+
+    turns: list[tuple[VoicePresetId, str]] = []
+    for ln in lines:
+        m = _PRESET_TURN_RE.match(ln)
+        if m:
+            preset = m.group(1).lower()
+            body = m.group(2).strip()
+            if body:
+                turns.append((preset, body))  # type: ignore[arg-type]
+        else:
+            turns.append((default_preset, ln))
+    return turns
+
+
+def strip_voice_tags_for_display(text: str) -> str:
+    """Strip inline `[preset]` and `[emotion]` tags cleanly for on-screen subtitles."""
+    out_lines: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m = _PRESET_TURN_RE.match(ln)
+        if m:
+            ln = m.group(2).strip()
+        ln = _EMOTION_TAG_RE.sub("", ln).strip()
+        if ln:
+            out_lines.append(ln)
+    return " ".join(out_lines)
+
+
+def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: float = 0.22) -> Optional[Path]:
+    """Concatenate multi-character voice turns with a crisp natural breath pause between speakers."""
+    if not turn_paths:
+        return None
+    if len(turn_paths) == 1:
+        if turn_paths[0] != output_path:
+            shutil.copyfile(turn_paths[0], output_path)
+        return output_path
+    if not shutil.which("ffmpeg"):
+        shutil.copyfile(turn_paths[0], output_path)
+        return output_path
+
+    cmd = ["ffmpeg", "-y"]
+    for tp in turn_paths:
+        cmd.extend(["-i", str(tp)])
+
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    for idx in range(len(turn_paths)):
+        if idx < len(turn_paths) - 1:
+            filter_parts.append(f"[{idx}:a]apad=pad_dur={pause_sec:.2f}[t{idx}]")
+            concat_inputs.append(f"[t{idx}]")
+        else:
+            concat_inputs.append(f"[{idx}:a]")
+    fc = ";".join(filter_parts) + (";" if filter_parts else "") + f"{''.join(concat_inputs)}concat=n={len(turn_paths)}:v=0:a=1[aout]"
+    cmd.extend(
+        [
+            "-filter_complex",
+            fc,
+            "-map",
+            "[aout]",
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(output_path),
+        ]
+    )
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 1024:
+        return output_path
+    shutil.copyfile(turn_paths[0], output_path)
+    return output_path
+
+
 async def synthesize_speech(
     text: str,
     voice_preset: VoicePresetId,
@@ -890,12 +990,54 @@ async def synthesize_speech(
     voice_engine: VoiceEngine = "local",
 ) -> Optional[Path]:
     """
-    Synthesize genuinely natural, scene-aware human & monster anime dialogue:
-    0. Optional Cloud Studio: ElevenLabs API (when voice_engine='elevenlabs' & key set).
-    1. Primary Local: Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU.
-    2. Secondary Local: Kokoro-82M ONNX neural actor voices.
-    3. Fallback: Verified Edge-TTS neural voices -> studio mastering.
+    Synthesize genuinely natural, scene-aware human & monster anime dialogue
+    (including multi-character `[preset] line` panels) across Gemini TTS, ElevenLabs,
+    Qwen3-TTS 1.7B, Kokoro-82M, and Edge-TTS.
     """
+    turns = parse_dialogue_turns(text, voice_preset)
+    if not turns:
+        return None
+    if len(turns) == 1:
+        turn_preset, turn_text = turns[0]
+        return await _synthesize_single_turn(
+            turn_text,
+            turn_preset,
+            output_path,
+            vfx=vfx,
+            camera_move=camera_move,
+            voice_engine=voice_engine,
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    turn_files: list[Path] = []
+    try:
+        for idx, (turn_preset, turn_text) in enumerate(turns):
+            turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.mp3")
+            res = await _synthesize_single_turn(
+                turn_text,
+                turn_preset,
+                turn_out,
+                vfx=vfx,
+                camera_move=camera_move,
+                voice_engine=voice_engine,
+            )
+            if res and res.exists():
+                turn_files.append(res)
+        return _stitch_turn_clips(turn_files, output_path)
+    finally:
+        for tf in turn_files:
+            if tf != output_path:
+                tf.unlink(missing_ok=True)
+
+
+async def _synthesize_single_turn(
+    text: str,
+    voice_preset: VoicePresetId,
+    output_path: Path,
+    vfx: str = "none",
+    camera_move: str = "push_in",
+    voice_engine: VoiceEngine = "local",
+) -> Optional[Path]:
     spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
         return None
@@ -1032,7 +1174,7 @@ def build_subtitles(
     sub_idx = 1
 
     for shot, start_s, end_s in timeline_entries:
-        dialogue = _EMOTION_TAG_RE.sub("", shot.dialogue.strip()).strip()
+        dialogue = strip_voice_tags_for_display(shot.dialogue)
         if not dialogue:
             continue
 

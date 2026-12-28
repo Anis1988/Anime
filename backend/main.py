@@ -21,6 +21,7 @@ from models import (
     YouTubeDeployRequest,
 )
 from services.anime_renderer import render_episode
+from services.cast_director import auto_cast_panel_with_vision
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
 from services.voice_engine import (
@@ -191,10 +192,19 @@ async def upload_panels(
         for p_path in panel_paths:
             idx = len(ep.shots)
             detected_dialogue = extract_panel_dialogue(p_path) if auto_ocr else ""
+            speaker_name = ""
             inferred_voice = infer_character_voice(
                 dialogue=detected_dialogue,
                 filename_hint=raw_name,
             )
+            if auto_ocr:
+                vision_cast = auto_cast_panel_with_vision(
+                    p_path,
+                    fallback_dialogue=detected_dialogue,
+                    filename_hint=raw_name,
+                )
+                if vision_cast:
+                    inferred_voice, speaker_name, detected_dialogue = vision_cast
             camera_move = _AUTO_CAMERA_SEQUENCE[idx % len(_AUTO_CAMERA_SEQUENCE)]
             ep.shots.append(
                 Shot(
@@ -203,11 +213,36 @@ async def upload_panels(
                     image_url=f"/media/panels/{p_path.name}",
                     camera_move=camera_move,
                     transition="crossfade" if idx > 0 else "cut",
+                    speaker_name=speaker_name,
                     voice_preset=inferred_voice,
                     dialogue=detected_dialogue,
                 )
             )
 
+    _save_project(project)
+    return ep
+
+
+@app.post("/api/episodes/{episode_id}/auto-cast", response_model=Episode)
+def auto_cast_episode_voices(episode_id: str) -> Episode:
+    """Inspect every panel image in an episode and auto-assign exact character voices (female/male/elder/monster) per bubble."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    for shot in ep.shots:
+        panel_path = PANELS_DIR / shot.image_filename
+        vision_cast = auto_cast_panel_with_vision(
+            panel_path,
+            fallback_dialogue=shot.dialogue,
+            filename_hint=shot.image_filename,
+        )
+        if vision_cast:
+            shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
+        else:
+            shot.voice_preset = infer_character_voice(
+                dialogue=shot.dialogue,
+                speaker_name=shot.speaker_name,
+                filename_hint=shot.image_filename,
+            )
     _save_project(project)
     return ep
 
@@ -219,13 +254,20 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
     for shot in ep.shots:
         if shot.id == shot_id:
             panel_path = PANELS_DIR / shot.image_filename
-            shot.dialogue = extract_panel_dialogue(panel_path)
-            inferred = infer_character_voice(
-                dialogue=shot.dialogue,
-                speaker_name=shot.speaker_name,
+            ocr_text = extract_panel_dialogue(panel_path)
+            vision_cast = auto_cast_panel_with_vision(
+                panel_path,
+                fallback_dialogue=ocr_text,
+                filename_hint=shot.image_filename,
             )
-            if shot.voice_preset == "narrator" and inferred != "narrator":
-                shot.voice_preset = inferred
+            if vision_cast:
+                shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
+            else:
+                shot.dialogue = ocr_text
+                shot.voice_preset = infer_character_voice(
+                    dialogue=shot.dialogue,
+                    speaker_name=shot.speaker_name,
+                )
             _save_project(project)
             return shot
     raise HTTPException(status_code=404, detail="Shot not found")
@@ -265,10 +307,18 @@ async def quick_generate_video(
 
         for p_path in panel_paths:
             detected_dialogue = extract_panel_dialogue(p_path)
+            speaker_name = ""
             inferred_voice = infer_character_voice(
                 dialogue=detected_dialogue,
                 filename_hint=raw_name,
             )
+            vision_cast = auto_cast_panel_with_vision(
+                p_path,
+                fallback_dialogue=detected_dialogue,
+                filename_hint=raw_name,
+            )
+            if vision_cast:
+                inferred_voice, speaker_name, detected_dialogue = vision_cast
             camera_move = _AUTO_CAMERA_SEQUENCE[shot_idx % len(_AUTO_CAMERA_SEQUENCE)]
             ep.shots.append(
                 Shot(
@@ -277,6 +327,7 @@ async def quick_generate_video(
                     image_url=f"/media/panels/{p_path.name}",
                     camera_move=camera_move,
                     transition="crossfade" if shot_idx > 0 else "cut",
+                    speaker_name=speaker_name,
                     voice_preset=inferred_voice,
                     dialogue=detected_dialogue,
                 )

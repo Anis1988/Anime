@@ -38,6 +38,7 @@ export const App: React.FC = () => {
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [autoCasting, setAutoCasting] = useState(false);
   const [quickGenerating, setQuickGenerating] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
   const [renderStatus, setRenderStatus] = useState<RenderStatus | null>(null);
@@ -211,6 +212,24 @@ export const App: React.FC = () => {
     updateActiveEpisode({ shots: remaining });
     if (selectedShotId === shotId) {
       setSelectedShotId(remaining[0]?.id ?? null);
+    }
+  };
+
+  const handleAutoCast = async () => {
+    if (!project || !activeEpisode) return;
+    setAutoCasting(true);
+    setErrorBanner(null);
+    try {
+      const updatedEp = await api.autoCastEpisode(activeEpisode.id);
+      setProject({
+        ...project,
+        episodes: project.episodes.map((e) => (e.id === updatedEp.id ? updatedEp : e)),
+      });
+      setHasUnsavedEdits(true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Auto-cast failed");
+    } finally {
+      setAutoCasting(false);
     }
   };
 
@@ -529,6 +548,17 @@ export const App: React.FC = () => {
           >
             <Music className="h-3.5 w-3.5 text-studio-cobalt" />
             BGM
+          </button>
+
+          <button
+            type="button"
+            disabled={autoCasting || activeEpisode.shots.length === 0}
+            onClick={handleAutoCast}
+            className="flex items-center gap-1 rounded-md border bg-studio-elevated px-2 py-1 text-xs text-studio-ink hover:bg-studio-border disabled:opacity-40"
+            title="Inspect every panel and auto-assign exact female/male/old man/monster voices per speech bubble"
+          >
+            <Wand2 className={`h-3.5 w-3.5 text-amber-400 ${autoCasting ? "animate-spin" : ""}`} />
+            {autoCasting ? "Casting..." : "Auto-Cast"}
           </button>
         </div>
 

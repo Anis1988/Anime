@@ -223,11 +223,17 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
                   const isManga = subStyle === "manga_ink";
                   const isGold = subStyle === "retro_gold";
                   const cleanText = selectedShot.dialogue
-                    .replace(
-                      /^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*/i,
-                      ""
+                    .split(/\r?\n/)
+                    .map((ln) =>
+                      ln
+                        .replace(
+                          /^\s*\[(female_lead|female|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator|excited|angry|shout|battle|whisper|sad|calm|epic|dramatic)\]\s*/i,
+                          ""
+                        )
+                        .trim()
                     )
-                    .trim();
+                    .filter(Boolean)
+                    .join(" ");
                   return (
                     <div className="pointer-events-none absolute inset-x-6 bottom-5 flex flex-col items-center">
                       {selectedShot.speaker_name && (

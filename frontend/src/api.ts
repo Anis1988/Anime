@@ -76,6 +76,14 @@ export const api = {
     );
   },
 
+  async autoCastEpisode(episodeId: string): Promise<Episode> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/auto-cast`, {
+        method: "POST",
+      })
+    );
+  },
+
   async uploadBgm(episodeId: string, file: File): Promise<Episode> {
     const form = new FormData();
     form.append("file", file);
