@@ -77,7 +77,11 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
     if (!selectedShot || !selectedShot.dialogue.trim()) return;
     setSpeaking(true);
     try {
-      const blob = await api.previewVoice(selectedShot.dialogue, selectedShot.voice_preset);
+      const blob = await api.previewVoice(
+        selectedShot.dialogue,
+        selectedShot.voice_preset,
+        episode.voice_engine ?? "local"
+      );
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       audio.onended = () => URL.revokeObjectURL(url);

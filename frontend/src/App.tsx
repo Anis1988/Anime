@@ -372,6 +372,7 @@ export const App: React.FC = () => {
         <SimpleCreator
           episode={activeEpisode}
           renderStatus={renderStatus}
+          renderVersion={renderVersion}
           generating={quickGenerating}
           uploadProgressText={uploadProgressText}
           onQuickGenerate={handleQuickGenerate}

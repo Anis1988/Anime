@@ -16,6 +16,7 @@ import type { Episode, RenderStatus } from "../types";
 interface SimpleCreatorProps {
   episode: Episode;
   renderStatus: RenderStatus | null;
+  renderVersion: number;
   generating: boolean;
   uploadProgressText: string | null;
   onQuickGenerate: (files: File[]) => void;
@@ -31,6 +32,7 @@ function formatBytes(bytes: number): string {
 export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
   episode,
   renderStatus,
+  renderVersion,
   generating,
   uploadProgressText,
   onQuickGenerate,
@@ -255,8 +257,8 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
             </div>
 
             <video
-              key={readyVideoUrl}
-              src={readyVideoUrl}
+              key={`${readyVideoUrl}-${renderVersion}`}
+              src={`${readyVideoUrl}?v=${renderVersion}`}
               controls
               playsInline
               className="aspect-video w-full rounded-xl border bg-black"
