@@ -115,6 +115,8 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [readingOcr, setReadingOcr] = useState(false);
   const [voiceModalTurnIdx, setVoiceModalTurnIdx] = useState<number | null>(null);
+  const [syncAcrossEpisode, setSyncAcrossEpisode] = useState(true);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const groupedVoices = useMemo(() => {
     const groups = new Map<string, VoiceOption[]>();
@@ -148,6 +150,49 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
       dialogue,
       voice_preset: primaryPreset,
     });
+  };
+
+  const handleVoiceChange = (turnIdx: number, newPreset: VoicePresetId) => {
+    const oldPreset = turns[turnIdx]?.preset ?? shot.voice_preset;
+    if (oldPreset === newPreset) return;
+
+    if (!syncAcrossEpisode) {
+      const next = turns.map((t, i) => (i === turnIdx ? { ...t, preset: newPreset } : t));
+      applyTurns(next);
+      return;
+    }
+
+    let updatedPanels = 0;
+    const nextShots = episode.shots.map((s) => {
+      const sTurns = parseTurns(s.dialogue, s.voice_preset);
+      const hasMatch = sTurns.some((t) => t.preset === oldPreset) || s.voice_preset === oldPreset;
+      if (!hasMatch && s.id !== shot.id) return s;
+
+      const mappedTurns = sTurns.map((t, i) => {
+        if (s.id === shot.id && i === turnIdx) return { ...t, preset: newPreset };
+        if (t.preset === oldPreset) return { ...t, preset: newPreset };
+        return t;
+      });
+
+      updatedPanels += 1;
+      if (!s.dialogue.trim()) {
+        return { ...s, voice_preset: newPreset };
+      }
+      const { dialogue, primaryPreset } = serializeTurns(mappedTurns);
+      return {
+        ...s,
+        dialogue,
+        voice_preset: primaryPreset,
+      };
+    });
+
+    onUpdateEpisode({ shots: nextShots });
+    setSyncNotice(
+      updatedPanels > 1
+        ? `Synced across ${updatedPanels} panels`
+        : "Updated on this panel"
+    );
+    window.setTimeout(() => setSyncNotice(null), 3000);
   };
 
   const playVoiceSample = async (text: string, preset: VoicePresetId, key: string) => {
@@ -209,6 +254,22 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             </div>
           </div>
 
+          <div className="mb-2 flex items-center justify-between text-[10px]">
+            <label
+              className="flex cursor-pointer items-center gap-1.5 text-studio-muted hover:text-studio-ink"
+              title="When enabled, changing a character's voice automatically updates all other panels using that voice"
+            >
+              <input
+                type="checkbox"
+                checked={syncAcrossEpisode}
+                onChange={(e) => setSyncAcrossEpisode(e.target.checked)}
+                className="accent-studio-cobalt"
+              />
+              Auto-sync voice across panels
+            </label>
+            {syncNotice && <span className="font-medium text-emerald-400">{syncNotice}</span>}
+          </div>
+
           <div className="space-y-2">
             {turns.map((turn, idx) => (
               <div
@@ -218,12 +279,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                 <div className="mb-1.5 flex items-center gap-1">
                   <select
                     value={turn.preset}
-                    onChange={(e) => {
-                      const next = turns.map((t, i) =>
-                        i === idx ? { ...t, preset: e.target.value as VoicePresetId } : t
-                      );
-                      applyTurns(next);
-                    }}
+                    onChange={(e) => handleVoiceChange(idx, e.target.value as VoicePresetId)}
                     className="min-w-0 flex-1 rounded border bg-studio-surface px-1.5 py-1 text-[11px] font-medium text-studio-ink"
                   >
                     {groupedVoices.map(([cat, list]) => (
@@ -492,10 +548,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                const next = turns.map((t, i) =>
-                                  i === voiceModalTurnIdx ? { ...t, preset: v.id } : t
-                                );
-                                applyTurns(next);
+                                handleVoiceChange(voiceModalTurnIdx, v.id);
                                 setVoiceModalTurnIdx(null);
                               }}
                               className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
