@@ -812,12 +812,9 @@ def _try_gemini_tts_sync(
         else ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
     )
 
-    direction = _build_voice_design_instruct(voice_preset, mood)
-    prompt_text = f"Act as {direction} Read ONLY the following anime dialogue line aloud:\n\n{text}"
-
     payload = json.dumps(
         {
-            "contents": [{"parts": [{"text": prompt_text}]}],
+            "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
                 "speechConfig": {
