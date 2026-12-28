@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Optional
 
@@ -660,6 +662,21 @@ def probe_audio_duration(audio_path: Path) -> float:
         return 2.0
 
 
+# Curated Google AI Studio Gemini TTS prebuilt studio voices (override via backend/.env)
+GEMINI_VOICE_MAP: dict[VoicePresetId, str] = {
+    "male": "Orus",          # Firm, deep masculine anime hero
+    "protagonist": "Fenrir", # Passionate, bold shonen manga hero
+    "mentor": "Algenib",     # Gravelly, deep weathered elder
+    "rival": "Charon",       # Low, cold commanding antagonist
+    "monster": "Algenib",    # Gravelly base -> dual-layer demonic monster FX
+    "narrator": "Rasalgethi",# Cinematic deep storyteller
+    "female": "Aoede",       # Natural expressive woman
+    "female_lead": "Kore",   # Strong, firm anime heroine
+    "little_girl": "Leda",   # Bright youthful girl
+    "little_boy": "Puck",    # Lively youthful boy
+    "sidekick": "Zephyr",    # Bright energetic youth
+}
+
 # Curated ElevenLabs premade Voice IDs per character archetype (override via backend/.env)
 ELEVENLABS_VOICE_MAP: dict[VoicePresetId, str] = {
     "male": "pNInz6obpgDQGcFmaJgB",        # Adam (deep masculine baritone)
@@ -699,8 +716,96 @@ def _read_env_value(key: str) -> str:
     return ""
 
 
+def is_gemini_tts_configured() -> bool:
+    return bool(_read_env_value("GEMINI_API_KEY"))
+
+
 def is_elevenlabs_configured() -> bool:
     return bool(_read_env_value("ELEVENLABS_API_KEY"))
+
+
+def _try_gemini_tts_sync(
+    text: str,
+    voice_preset: VoicePresetId,
+    mood: SceneMood,
+    raw_out: Path,
+) -> bool:
+    api_key = _read_env_value("GEMINI_API_KEY")
+    if not api_key:
+        return False
+
+    override_key = f"GEMINI_VOICE_{voice_preset.upper()}"
+    voice_name = _read_env_value(override_key) or GEMINI_VOICE_MAP.get(
+        voice_preset, GEMINI_VOICE_MAP["male"]
+    )
+    custom_model = _read_env_value("GEMINI_TTS_MODEL")
+    candidate_models = (
+        [custom_model]
+        if custom_model
+        else ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"]
+    )
+
+    direction = _build_voice_design_instruct(voice_preset, mood)
+    prompt_text = f"Act as {direction} Read ONLY the following anime dialogue line aloud:\n\n{text}"
+
+    payload = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt_text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": voice_name}
+                    }
+                },
+            },
+        }
+    ).encode("utf-8")
+
+    for model_id in candidate_models:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_id}:generateContent?key={api_key}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+
+        parts = (
+            body.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [])
+        )
+        for part in parts:
+            inline = part.get("inlineData") or part.get("inline_data")
+            if not inline or not inline.get("data"):
+                continue
+            audio_bytes = base64.b64decode(inline["data"])
+            if len(audio_bytes) <= 1024:
+                continue
+            mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+            if "l16" in mime or "pcm" in mime:
+                rate_match = re.search(r"rate=(\d+)", mime)
+                sr = int(rate_match.group(1)) if rate_match else 24000
+                with wave.open(str(raw_out), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(sr)
+                    wf.writeframes(audio_bytes)
+            else:
+                raw_out.write_bytes(audio_bytes)
+            if raw_out.exists() and raw_out.stat().st_size > 1024:
+                return True
+    raw_out.unlink(missing_ok=True)
+    return False
 
 
 def _try_elevenlabs_tts_sync(
@@ -814,7 +919,24 @@ async def synthesize_speech(
         mood_delta = -0.08
     final_speed = max(0.75, min(1.22, base_speed + mood_delta))
 
-    # 0. Optional Cloud Studio: ElevenLabs (auto-falls back to Qwen3 if key missing/error)
+    # 0a. Optional Cloud Studio: Google AI Studio Gemini TTS (auto-falls back to Qwen3)
+    if voice_engine == "gemini" and is_gemini_tts_configured():
+        gem_wav = output_path.with_suffix(".gemini.wav")
+        ok = await asyncio.to_thread(
+            _try_gemini_tts_sync,
+            spoken_text,
+            voice_preset,
+            mood,
+            gem_wav,
+        )
+        if ok:
+            _master_voice_clip(gem_wav, output_path, voice_preset, mood)
+            gem_wav.unlink(missing_ok=True)
+            if output_path.exists() and output_path.stat().st_size > 1024:
+                return output_path
+        gem_wav.unlink(missing_ok=True)
+
+    # 0b. Optional Cloud Studio: ElevenLabs (auto-falls back to Qwen3 if key missing/error)
     if voice_engine == "elevenlabs" and is_elevenlabs_configured():
         el_mp3 = output_path.with_suffix(".elevenlabs.mp3")
         ok = await asyncio.to_thread(

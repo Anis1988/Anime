@@ -32,7 +32,7 @@ ResolutionPreset = Literal["1080p", "4k"]
 
 SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
 
-VoiceEngine = Literal["local", "elevenlabs"]
+VoiceEngine = Literal["local", "gemini", "elevenlabs"]
 
 VoicePresetId = Literal[
     "female",

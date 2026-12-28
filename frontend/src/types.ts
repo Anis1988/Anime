@@ -25,7 +25,7 @@ export type ResolutionPreset = "1080p" | "4k";
 
 export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
 
-export type VoiceEngine = "local" | "elevenlabs";
+export type VoiceEngine = "local" | "gemini" | "elevenlabs";
 
 export type VoicePresetId =
   | "female"
@@ -102,6 +102,7 @@ export interface VoiceOption {
 export interface HealthInfo {
   status: string;
   youtube_oauth_configured: boolean;
+  gemini_tts_configured?: boolean;
   elevenlabs_configured?: boolean;
   voices: VoiceOption[];
 }

@@ -33,6 +33,7 @@ export const App: React.FC = () => {
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [elevenlabsConfigured, setElevenlabsConfigured] = useState(false);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
@@ -52,6 +53,7 @@ export const App: React.FC = () => {
         setProject(proj);
         setVoices(health.voices);
         setOauthConfigured(health.youtube_oauth_configured);
+        setGeminiConfigured(Boolean(health.gemini_tts_configured));
         setElevenlabsConfigured(Boolean(health.elevenlabs_configured));
         if (proj.episodes.length > 0) {
           const ep = proj.episodes[0];
@@ -320,7 +322,33 @@ export const App: React.FC = () => {
               </button>
               <button
                 type="button"
+                onClick={() => updateActiveEpisode({ voice_engine: "gemini" })}
+                title={
+                  geminiConfigured
+                    ? "Google AI Studio Gemini TTS (Ready)"
+                    : "Add GEMINI_API_KEY to backend/.env (falls back to Qwen3)"
+                }
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  activeEpisode.voice_engine === "gemini"
+                    ? "bg-studio-cobalt text-white"
+                    : "text-studio-muted hover:text-studio-ink"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    geminiConfigured ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                Gemini TTS
+              </button>
+              <button
+                type="button"
                 onClick={() => updateActiveEpisode({ voice_engine: "elevenlabs" })}
+                title={
+                  elevenlabsConfigured
+                    ? "ElevenLabs Cloud Studio (Ready)"
+                    : "Add ELEVENLABS_API_KEY to backend/.env (falls back to Qwen3)"
+                }
                 className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
                   activeEpisode.voice_engine === "elevenlabs"
                     ? "bg-studio-cobalt text-white"
@@ -478,6 +506,9 @@ export const App: React.FC = () => {
             className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
           >
             <option value="local">Voice: Qwen3 Local</option>
+            <option value="gemini">
+              {geminiConfigured ? "Voice: Gemini TTS (Ready)" : "Voice: Gemini TTS (Add Key)"}
+            </option>
             <option value="elevenlabs">
               {elevenlabsConfigured ? "Voice: ElevenLabs (Ready)" : "Voice: ElevenLabs (Add Key)"}
             </option>

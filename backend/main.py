@@ -27,6 +27,7 @@ from services.voice_engine import (
     VOICE_MAP,
     infer_character_voice,
     is_elevenlabs_configured,
+    is_gemini_tts_configured,
     synthesize_speech,
 )
 from services.youtube_service import (
@@ -119,6 +120,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "video_output_dir": str(RENDERS_DIR),
         "youtube_oauth_configured": (BACKEND_ROOT / "client_secrets.json").exists(),
+        "gemini_tts_configured": is_gemini_tts_configured(),
         "elevenlabs_configured": is_elevenlabs_configured(),
         "voices": [
             {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
