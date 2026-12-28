@@ -742,7 +742,7 @@ def _try_gemini_tts_sync(
     candidate_models = (
         [custom_model]
         if custom_model
-        else ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"]
+        else ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
     )
 
     direction = _build_voice_design_instruct(voice_preset, mood)

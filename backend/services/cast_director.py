@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import mimetypes
 import re
@@ -8,6 +9,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
+
+from PIL import Image
 
 from models import VoicePresetId
 from services.voice_engine import VOICE_MAP, _read_env_value, infer_character_voice
@@ -75,11 +78,22 @@ def auto_cast_panel_with_vision(
     if not api_key or not panel_path.exists():
         return None
 
-    mime_type, _ = mimetypes.guess_type(str(panel_path))
-    if not mime_type or not mime_type.startswith("image/"):
-        mime_type = "image/png"
+    # Downscale large 4K panels to <=1280px JPEG in memory so Vision responds in ~1-2s
+    try:
+        with Image.open(panel_path) as im:
+            im = im.convert("RGB")
+            im.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            img_bytes = buf.getvalue()
+            mime_type = "image/jpeg"
+    except Exception:
+        mime_type, _ = mimetypes.guess_type(str(panel_path))
+        if not mime_type or not mime_type.startswith("image/"):
+            mime_type = "image/png"
+        img_bytes = panel_path.read_bytes()
 
-    b64_img = base64.b64encode(panel_path.read_bytes()).decode("ascii")
+    b64_img = base64.b64encode(img_bytes).decode("ascii")
     hint_note = (
         f"\nOCR text hint (may have merged bubbles or minor typos): {fallback_dialogue.strip()}"
         if fallback_dialogue.strip()
@@ -103,7 +117,7 @@ def auto_cast_panel_with_vision(
         }
     ).encode("utf-8")
 
-    for model_id in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+    for model_id in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.1-flash-lite"):
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model_id}:generateContent?key={api_key}"
