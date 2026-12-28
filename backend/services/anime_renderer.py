@@ -690,38 +690,44 @@ def render_episode(
                 pass
 
     aac_encoder = _select_aac_encoder()
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(raw_concat),
-        "-stream_loop",
-        "-1",
-        "-i",
-        str(bgm_path),
-        "-filter_complex",
-        f"{mix_prefix},{loudnorm_filter}[aout]",
-        "-map",
-        "0:v",
-        "-map",
-        "[aout]",
-        "-c:v",
-        "copy",
-        "-movflags",
-        "+faststart",
-        "-c:a",
-        aac_encoder,
-        "-b:a",
-        "256k",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        str(final_mp4),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg master pass failed: {res.stderr[-500:]}")
+    encoders_to_try = [aac_encoder, "aac"] if aac_encoder != "aac" else ["aac"]
+    last_err = ""
+    for enc in encoders_to_try:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_concat),
+            "-stream_loop",
+            "-1",
+            "-i",
+            str(bgm_path),
+            "-filter_complex",
+            f"{mix_prefix},{loudnorm_filter},aresample=48000[aout]",
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            enc,
+            "-b:a",
+            "256k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(final_mp4),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and final_mp4.exists() and final_mp4.stat().st_size > 1024:
+            break
+        last_err = res.stderr[-500:]
+    else:
+        raise RuntimeError(f"FFmpeg master pass failed: {last_err}")
 
     chapters_text = build_youtube_chapters(timeline_entries)
     chapters_path = output_dir / f"{ep_slug}_chapters.txt"
