@@ -17,14 +17,19 @@ from models import (
     Episode,
     RenderStatus,
     SeriesProject,
+    SfxPreviewRequest,
+    ShortsRenderRequest,
     Shot,
+    ThumbnailSelectRequest,
+    VoicePresetId,
     VoicePreviewRequest,
     YouTubeDeployRequest,
 )
-from services.anime_renderer import render_episode
+from services.anime_renderer import render_episode, render_shot_preview, render_shorts_hook
 from services.cast_director import auto_cast_panel_with_vision
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
+from services.sound_fx import SFX_CATALOG, generate_sfx_cue
 from services.voice_engine import (
     VOICE_MAP,
     infer_character_voice,
@@ -34,6 +39,7 @@ from services.voice_engine import (
 )
 from services.youtube_service import (
     export_youtube_bundle,
+    generate_youtube_package,
     generate_youtube_thumbnail,
     upload_to_youtube_direct,
 )
@@ -117,6 +123,17 @@ def _find_episode(project: SeriesProject, episode_id: str) -> Episode:
     raise HTTPException(status_code=404, detail="Episode not found")
 
 
+def _lookup_voice_bible(project: SeriesProject, speaker_name: str) -> VoicePresetId | None:
+    """Case-insensitive lookup in the series-wide character Voice Bible."""
+    key = speaker_name.strip().lower()
+    if not key:
+        return None
+    for name, preset in project.voice_bible.items():
+        if name.strip().lower() == key:
+            return preset
+    return None
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {
@@ -134,6 +151,7 @@ def health() -> dict[str, Any]:
             }
             for k, v in VOICE_MAP.items()
         ],
+        "sfx_options": SFX_CATALOG,
     }
 
 
@@ -230,6 +248,9 @@ async def upload_panels(
                 )
                 if vision_cast:
                     inferred_voice, speaker_name, detected_dialogue = vision_cast
+            bible_voice = _lookup_voice_bible(project, speaker_name)
+            if bible_voice:
+                inferred_voice = bible_voice
             camera_move = _AUTO_CAMERA_SEQUENCE[idx % len(_AUTO_CAMERA_SEQUENCE)]
             ep.shots.append(
                 Shot(
@@ -250,7 +271,7 @@ async def upload_panels(
 
 @app.post("/api/episodes/{episode_id}/auto-cast", response_model=Episode)
 def auto_cast_episode_voices(episode_id: str) -> Episode:
-    """Inspect every panel image in an episode and auto-assign exact character voices (female/male/elder/monster) per bubble."""
+    """Inspect every panel image in an episode and auto-assign exact character voices, honoring the Series Voice Bible."""
     project = _load_project()
     ep = _find_episode(project, episode_id)
     for shot in ep.shots:
@@ -268,6 +289,9 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
                 speaker_name=shot.speaker_name,
                 filename_hint=shot.image_filename,
             )
+        bible_voice = _lookup_voice_bible(project, shot.speaker_name)
+        if bible_voice:
+            shot.voice_preset = bible_voice
     _save_project(project)
     return ep
 
@@ -501,6 +525,170 @@ def get_render_status(job_id: str) -> RenderStatus:
     if job.status in ("queued", "rendering") and job_id in RENDER_START_TIMES:
         job.elapsed_sec = round(time.monotonic() - RENDER_START_TIMES[job_id], 1)
     return job
+
+
+@app.post("/api/sfx/preview")
+def preview_sfx(req: SfxPreviewRequest) -> FileResponse:
+    """Audition any built-in anime SFX cue as 48 kHz stereo WAV."""
+    out_path = PREVIEWS_DIR / f"sfx_{req.sfx}_{uuid.uuid4().hex[:8]}.wav"
+    result = generate_sfx_cue(req.sfx, out_path)
+    if not result or not result.exists():
+        raise HTTPException(status_code=400, detail="Select a specific SFX cue to audition.")
+    return FileResponse(path=str(result), media_type="audio/wav", filename=result.name)
+
+
+@app.post("/api/episodes/{episode_id}/shots/{shot_id}/preview")
+def preview_single_shot(episode_id: str, shot_id: str) -> dict[str, Any]:
+    """Render a fast 720p single-panel preview (voice + SFX + BGM + camera motion) in 1-2s."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    shot = next((s for s in ep.shots if s.id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="Shot not found")
+
+    started = time.monotonic()
+    preview_name = f"shot_{shot.id}_{uuid.uuid4().hex[:8]}.mp4"
+    out_mp4 = PREVIEWS_DIR / preview_name
+    job_work = WORK_DIR / f"preview_{uuid.uuid4().hex[:8]}"
+    try:
+        render_shot_preview(ep, shot, PANELS_DIR, BGM_DIR, job_work, out_mp4)
+    finally:
+        shutil.rmtree(job_work, ignore_errors=True)
+
+    return {
+        "video_url": f"/media/previews/{preview_name}",
+        "elapsed_sec": round(time.monotonic() - started, 1),
+    }
+
+
+@app.post("/api/episodes/{episode_id}/shots/{shot_id}/slice", response_model=Episode)
+def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
+    """Slice a tall vertical webtoon/manhwa panel in-place into individual clean panels."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    shot_idx = next((i for i, s in enumerate(ep.shots) if s.id == shot_id), -1)
+    if shot_idx < 0:
+        raise HTTPException(status_code=404, detail="Shot not found")
+
+    orig = ep.shots[shot_idx]
+    src_path = PANELS_DIR / orig.image_filename
+    if not src_path.exists():
+        raise HTTPException(status_code=404, detail="Panel image file not found")
+
+    sliced_paths = slice_manhwa_strip(src_path, PANELS_DIR, auto_slice=True)
+    if len(sliced_paths) <= 1:
+        return ep
+
+    new_shots: list[Shot] = []
+    for offset, p_path in enumerate(sliced_paths):
+        detected_dialogue = extract_panel_dialogue(p_path)
+        speaker_name = ""
+        inferred_voice = infer_character_voice(dialogue=detected_dialogue, filename_hint=p_path.name)
+        vision_cast = auto_cast_panel_with_vision(
+            p_path,
+            fallback_dialogue=detected_dialogue,
+            filename_hint=p_path.name,
+        )
+        if vision_cast:
+            inferred_voice, speaker_name, detected_dialogue = vision_cast
+        bible_voice = _lookup_voice_bible(project, speaker_name)
+        if bible_voice:
+            inferred_voice = bible_voice
+        new_shots.append(
+            Shot(
+                id=uuid.uuid4().hex[:10],
+                image_filename=p_path.name,
+                image_url=f"/media/panels/{p_path.name}",
+                camera_move=_AUTO_CAMERA_SEQUENCE[(shot_idx + offset) % len(_AUTO_CAMERA_SEQUENCE)],
+                transition="crossfade" if (shot_idx + offset) > 0 else "cut",
+                speaker_name=speaker_name,
+                voice_preset=inferred_voice,
+                dialogue=detected_dialogue,
+            )
+        )
+
+    ep.shots[shot_idx : shot_idx + 1] = new_shots
+    _save_project(project)
+    return ep
+
+
+@app.post("/api/episodes/{episode_id}/thumbnail", response_model=Episode)
+def select_episode_thumbnail(episode_id: str, req: ThumbnailSelectRequest) -> Episode:
+    """Pick any panel as the episode's YouTube 1280x720 thumbnail and regenerate it immediately."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    if not any(s.id == req.shot_id for s in ep.shots):
+        raise HTTPException(status_code=404, detail="Shot not found in this episode")
+
+    ep.thumbnail_shot_id = req.shot_id
+    thumb_path = RENDERS_DIR / f"episode_{ep.number:02d}_{ep.id[:6]}_thumb.jpg"
+    generate_youtube_thumbnail(ep, PANELS_DIR, thumb_path)
+    ep.last_thumb_path = str(thumb_path.resolve())
+    ep.last_render_thumb_url = f"/media/renders/{thumb_path.name}?t={int(time.time())}"
+    _save_project(project)
+    return ep
+
+
+@app.get("/api/episodes/{episode_id}/youtube-package")
+def get_youtube_package(episode_id: str) -> dict[str, Any]:
+    """Auto-generate YouTube title, SEO description with 00:00 chapters, and tags."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    return generate_youtube_package(project.title, ep)
+
+
+@app.post("/api/episodes/{episode_id}/render-shorts")
+def render_episode_shorts(episode_id: str, req: ShortsRenderRequest) -> dict[str, Any]:
+    """Render a 9:16 vertical YouTube Shorts hook from the episode's key panels."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    if not ep.shots:
+        raise HTTPException(status_code=400, detail="Add at least one panel first.")
+
+    started = time.monotonic()
+    job_work = WORK_DIR / f"shorts_{uuid.uuid4().hex[:8]}"
+    try:
+        shorts_mp4 = render_shorts_hook(
+            episode=ep,
+            panels_dir=PANELS_DIR,
+            bgm_dir=BGM_DIR,
+            work_dir=job_work,
+            output_dir=RENDERS_DIR,
+            max_panels=req.max_panels,
+            burn_captions=req.burn_captions,
+        )
+    finally:
+        shutil.rmtree(job_work, ignore_errors=True)
+
+    shorts_url = f"/media/renders/{shorts_mp4.name}"
+    ep.last_shorts_video_url = shorts_url
+    ep.last_shorts_path = str(shorts_mp4.resolve())
+    _save_project(project)
+
+    return {
+        "video_url": shorts_url,
+        "download_url": f"/api/episodes/{ep.id}/download-shorts",
+        "elapsed_sec": round(time.monotonic() - started, 1),
+        "episode": ep,
+    }
+
+
+@app.get("/api/episodes/{episode_id}/download-shorts")
+def download_episode_shorts(episode_id: str) -> FileResponse:
+    """Download the generated 9:16 YouTube Shorts MP4."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    if not ep.last_shorts_path:
+        raise HTTPException(status_code=404, detail="No Shorts video rendered yet.")
+    shorts_path = Path(ep.last_shorts_path)
+    if not shorts_path.exists():
+        raise HTTPException(status_code=404, detail="Shorts file not found.")
+    return FileResponse(
+        path=str(shorts_path),
+        media_type="video/mp4",
+        filename=shorts_path.name,
+        content_disposition_type="attachment",
+    )
 
 
 @app.post("/api/episodes/{episode_id}/youtube")

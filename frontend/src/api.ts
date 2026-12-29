@@ -1,4 +1,13 @@
-import type { Episode, HealthInfo, RenderStatus, SeriesProject, VoiceEngine, VoicePresetId } from "./types";
+import type {
+  Episode,
+  HealthInfo,
+  RenderStatus,
+  SeriesProject,
+  SfxCue,
+  VoiceEngine,
+  VoicePresetId,
+  YouTubePackage,
+} from "./types";
 
 async function checkJson<T>(res: Response): Promise<T> {
   if (!res.ok) {
@@ -74,9 +83,32 @@ export const api = {
     return `/api/episodes/${episodeId}/download`;
   },
 
+  getShortsDownloadUrl(episodeId: string): string {
+    return `/api/episodes/${episodeId}/download-shorts`;
+  },
+
   async ocrShot(episodeId: string, shotId: string): Promise<import("./types").Shot> {
     return checkJson(
       await fetch(`/api/episodes/${episodeId}/shots/${shotId}/ocr`, {
+        method: "POST",
+      })
+    );
+  },
+
+  async resliceShot(episodeId: string, shotId: string): Promise<Episode> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/shots/${shotId}/slice`, {
+        method: "POST",
+      })
+    );
+  },
+
+  async previewShot(
+    episodeId: string,
+    shotId: string
+  ): Promise<{ video_url: string; elapsed_sec: number }> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/shots/${shotId}/preview`, {
         method: "POST",
       })
     );
@@ -115,6 +147,16 @@ export const api = {
     return res.blob();
   },
 
+  async previewSfx(sfx: SfxCue): Promise<Blob> {
+    const res = await fetch("/api/sfx/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sfx }),
+    });
+    if (!res.ok) throw new Error("Select a specific SFX cue to audition.");
+    return res.blob();
+  },
+
   async startRender(episodeId: string): Promise<RenderStatus> {
     return checkJson(await fetch(`/api/episodes/${episodeId}/render`, { method: "POST" }));
   },
@@ -133,6 +175,39 @@ export const api = {
 
   async getRenderStatus(jobId: string): Promise<RenderStatus> {
     return checkJson(await fetch(`/api/renders/${jobId}`));
+  },
+
+  async selectThumbnailShot(episodeId: string, shotId: string): Promise<Episode> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/thumbnail`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shot_id: shotId }),
+      })
+    );
+  },
+
+  async getYouTubePackage(episodeId: string): Promise<YouTubePackage> {
+    return checkJson(await fetch(`/api/episodes/${episodeId}/youtube-package`));
+  },
+
+  async renderShorts(
+    episodeId: string,
+    maxPanels = 5,
+    burnCaptions = true
+  ): Promise<{
+    video_url: string;
+    download_url: string;
+    elapsed_sec: number;
+    episode: Episode;
+  }> {
+    return checkJson(
+      await fetch(`/api/episodes/${episodeId}/render-shorts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ max_panels: maxPanels, burn_captions: burnCaptions }),
+      })
+    );
   },
 
   async deployToYouTube(

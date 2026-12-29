@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookMarked,
   Clapperboard,
   Download,
   Music,
@@ -15,6 +16,7 @@ import { AnimeStage } from "./components/AnimeStage";
 import { PanelBin } from "./components/PanelBin";
 import { ShotInspector } from "./components/ShotInspector";
 import { SimpleCreator } from "./components/SimpleCreator";
+import { VoiceBibleModal } from "./components/VoiceBibleModal";
 import { YouTubeModal } from "./components/YouTubeModal";
 import type {
   AnimeStyle,
@@ -23,9 +25,11 @@ import type {
   RenderStatus,
   ResolutionPreset,
   SeriesProject,
+  SfxOption,
   Shot,
   VoiceEngine,
   VoiceOption,
+  VoicePresetId,
 } from "./types";
 
 export const App: React.FC = () => {
@@ -33,6 +37,7 @@ export const App: React.FC = () => {
   const [stageMode, setStageMode] = useState<"video" | "live">("video");
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [sfxOptions, setSfxOptions] = useState<SfxOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [elevenlabsConfigured, setElevenlabsConfigured] = useState(false);
@@ -46,6 +51,7 @@ export const App: React.FC = () => {
   const [renderVersion, setRenderVersion] = useState(1);
   const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [showYouTubeModal, setShowYouTubeModal] = useState(false);
+  const [showVoiceBibleModal, setShowVoiceBibleModal] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -54,6 +60,7 @@ export const App: React.FC = () => {
       .then(([proj, health]) => {
         setProject(proj);
         setVoices(health.voices);
+        setSfxOptions(health.sfx_options ?? []);
         setOauthConfigured(health.youtube_oauth_configured);
         setGeminiConfigured(Boolean(health.gemini_tts_configured));
         setElevenlabsConfigured(Boolean(health.elevenlabs_configured));
@@ -131,6 +138,49 @@ export const App: React.FC = () => {
       ),
     };
     void persistProject(updated);
+  };
+
+  const replaceEpisodeInProject = (updatedEp: Episode) => {
+    if (!project) return;
+    setProject({
+      ...project,
+      episodes: project.episodes.map((ep) => (ep.id === updatedEp.id ? updatedEp : ep)),
+    });
+  };
+
+  const handleSaveVoiceBibleEntry = (characterName: string, preset: VoicePresetId) => {
+    if (!project) return;
+    const clean = characterName.trim();
+    if (!clean) return;
+    const nextBible: Record<string, VoicePresetId> = { ...(project.voice_bible ?? {}) };
+    for (const k of Object.keys(nextBible)) {
+      if (k.toLowerCase() === clean.toLowerCase()) delete nextBible[k];
+    }
+    nextBible[clean] = preset;
+    void persistProject({ ...project, voice_bible: nextBible });
+  };
+
+  const handleSaveVoiceBibleModal = (
+    nextBible: Record<string, VoicePresetId>,
+    applyAllEpisodes: boolean
+  ) => {
+    if (!project) return;
+    let nextEpisodes = project.episodes;
+    if (applyAllEpisodes) {
+      const lookup = new Map<string, VoicePresetId>();
+      for (const [name, preset] of Object.entries(nextBible)) {
+        lookup.set(name.trim().toLowerCase(), preset);
+      }
+      nextEpisodes = project.episodes.map((ep) => ({
+        ...ep,
+        shots: ep.shots.map((s) => {
+          const matched = lookup.get(s.speaker_name.trim().toLowerCase());
+          return matched ? { ...s, voice_preset: matched } : s;
+        }),
+      }));
+      setHasUnsavedEdits(true);
+    }
+    void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
   };
 
   const handleAddEpisode = async () => {
@@ -609,6 +659,21 @@ export const App: React.FC = () => {
             <Wand2 className={`h-3.5 w-3.5 text-amber-400 ${autoCasting ? "animate-spin" : ""}`} />
             {autoCasting ? "Casting..." : "Auto-Cast"}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setShowVoiceBibleModal(true)}
+            className="flex items-center gap-1 rounded-md border bg-studio-elevated px-2 py-1 text-xs text-studio-ink hover:bg-studio-border"
+            title="Manage series-wide Character Voice Bible across all episodes"
+          >
+            <BookMarked className="h-3.5 w-3.5 text-emerald-400" />
+            Bible
+            {Object.keys(project.voice_bible ?? {}).length > 0 && (
+              <span className="rounded bg-emerald-500/20 px-1 text-[10px] font-bold text-emerald-300">
+                {Object.keys(project.voice_bible ?? {}).length}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -697,10 +762,20 @@ export const App: React.FC = () => {
           episode={activeEpisode}
           shot={selectedShot}
           voices={voices}
+          sfxOptions={sfxOptions}
+          voiceBible={project.voice_bible ?? {}}
           hasUnsavedEdits={hasUnsavedEdits}
           isRendering={isRendering}
           onChangeShot={handleUpdateShot}
           onUpdateEpisode={updateActiveEpisode}
+          onSaveVoiceBibleEntry={handleSaveVoiceBibleEntry}
+          onEpisodeReplaced={(updatedEp) => {
+            replaceEpisodeInProject(updatedEp);
+            setHasUnsavedEdits(true);
+            if (updatedEp.shots.length > 0) {
+              setSelectedShotId(updatedEp.shots[0].id);
+            }
+          }}
           onRender={handleRender}
         />
       </main>
@@ -710,7 +785,17 @@ export const App: React.FC = () => {
           episode={activeEpisode}
           seriesTitle={project.title}
           oauthConfigured={oauthConfigured}
+          onEpisodeUpdated={replaceEpisodeInProject}
           onClose={() => setShowYouTubeModal(false)}
+        />
+      )}
+
+      {showVoiceBibleModal && (
+        <VoiceBibleModal
+          voiceBible={project.voice_bible ?? {}}
+          voices={voices}
+          onSave={handleSaveVoiceBibleModal}
+          onClose={() => setShowVoiceBibleModal(false)}
         />
       )}
     </div>

@@ -109,8 +109,16 @@
   animation: animeVerticalReveal var(--shot-dur, 4s) ease-in-out forwards;
 }
 
+.motion-webtoon_pan_down {
+  animation: animeVerticalReveal var(--shot-dur, 4s) linear forwards;
+}
+
 .motion-action_shake {
   animation: animeShake 0.32s linear infinite;
+}
+
+.motion-punch_zoom_shake {
+  animation: animePushIn var(--shot-dur, 4s) cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .motion-static {

@@ -11,13 +11,26 @@ export type CameraMove =
   | "pan_left"
   | "pan_right"
   | "vertical_reveal"
+  | "webtoon_pan_down"
   | "action_shake"
+  | "punch_zoom_shake"
   | "dramatic_zoom"
   | "static";
 
 export type TransitionType = "cut" | "crossfade" | "flash_white" | "dip_to_black";
 
 export type VfxOverlay = "none" | "speed_lines" | "impact_flash" | "vignette" | "letterbox";
+
+export type SfxCue =
+  | "auto"
+  | "none"
+  | "sword_slash"
+  | "heavy_impact"
+  | "whoosh"
+  | "dramatic_boom"
+  | "monster_roar"
+  | "sparkle_chime"
+  | "heartbeat";
 
 export type AspectRatio = "16:9" | "9:16";
 
@@ -54,6 +67,7 @@ export interface Shot {
   camera_move: CameraMove;
   transition: TransitionType;
   vfx: VfxOverlay;
+  sfx?: SfxCue;
   speaker_name: string;
   voice_preset: VoicePresetId;
   dialogue: string;
@@ -75,17 +89,21 @@ export interface Episode {
   bgm_mood?: BgmMood;
   bgm_filename: string | null;
   bgm_volume: number;
+  auto_emotion_pacing?: boolean;
+  thumbnail_shot_id?: string | null;
   shots: Shot[];
   last_render_video_url: string | null;
   last_render_srt_url: string | null;
   last_render_thumb_url: string | null;
   last_render_elapsed_sec?: number | null;
+  last_shorts_video_url?: string | null;
 }
 
 export interface SeriesProject {
   id: string;
   title: string;
   description: string;
+  voice_bible?: Record<string, VoicePresetId>;
   episodes: Episode[];
 }
 
@@ -109,10 +127,24 @@ export interface VoiceOption {
   edge_voice: string;
 }
 
+export interface SfxOption {
+  id: SfxCue;
+  label: string;
+}
+
+export interface YouTubePackage {
+  title: string;
+  description: string;
+  tags: string[];
+  chapters: string;
+  estimated_duration_sec: number;
+}
+
 export interface HealthInfo {
   status: string;
   youtube_oauth_configured: boolean;
   gemini_tts_configured?: boolean;
   elevenlabs_configured?: boolean;
   voices: VoiceOption[];
+  sfx_options?: SfxOption[];
 }

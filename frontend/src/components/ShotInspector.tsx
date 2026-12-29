@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from "react";
-import { Plus, RefreshCw, ScanText, Users, Volume2, X } from "lucide-react";
+import { BookMarked, Plus, RefreshCw, ScanText, Scissors, Users, Volume2, X } from "lucide-react";
 import { api } from "../api";
 import type {
   BgmMood,
   CameraMove,
   Episode,
+  SfxCue,
+  SfxOption,
   Shot,
   SubtitleStyle,
   TransitionType,
@@ -17,10 +19,14 @@ interface ShotInspectorProps {
   episode: Episode;
   shot: Shot | null;
   voices: VoiceOption[];
+  sfxOptions: SfxOption[];
+  voiceBible: Record<string, VoicePresetId>;
   hasUnsavedEdits: boolean;
   isRendering: boolean;
   onChangeShot: (updated: Shot) => void;
   onUpdateEpisode: (patch: Partial<Episode>) => void;
+  onSaveVoiceBibleEntry: (characterName: string, preset: VoicePresetId) => void;
+  onEpisodeReplaced: (ep: Episode) => void;
   onRender: () => void;
 }
 
@@ -84,7 +90,9 @@ const CAMERA_OPTIONS: { value: CameraMove; label: string }[] = [
   { value: "pan_left", label: "Pan Left" },
   { value: "pan_right", label: "Pan Right" },
   { value: "vertical_reveal", label: "Vertical Reveal" },
+  { value: "webtoon_pan_down", label: "Webtoon Pan Down" },
   { value: "action_shake", label: "Impact Shake" },
+  { value: "punch_zoom_shake", label: "Punch Zoom + Flash" },
   { value: "static", label: "Static" },
 ];
 
@@ -103,18 +111,36 @@ const TRANSITION_OPTIONS: { value: TransitionType; label: string }[] = [
   { value: "dip_to_black", label: "Dip to Black" },
 ];
 
+const DEFAULT_SFX_OPTIONS: SfxOption[] = [
+  { id: "auto", label: "Auto (Match Scene)" },
+  { id: "none", label: "None (Off)" },
+  { id: "sword_slash", label: "Sword Slash" },
+  { id: "heavy_impact", label: "Heavy Impact Hit" },
+  { id: "whoosh", label: "Fast Anime Whoosh" },
+  { id: "dramatic_boom", label: "Dramatic Tension Boom" },
+  { id: "monster_roar", label: "Monster Sub-Growl" },
+  { id: "sparkle_chime", label: "Magic Sparkle Chime" },
+  { id: "heartbeat", label: "Suspense Heartbeat" },
+];
+
 export const ShotInspector: React.FC<ShotInspectorProps> = ({
   episode,
   shot,
   voices,
+  sfxOptions,
+  voiceBible,
   hasUnsavedEdits,
   isRendering,
   onChangeShot,
   onUpdateEpisode,
+  onSaveVoiceBibleEntry,
+  onEpisodeReplaced,
   onRender,
 }) => {
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [readingOcr, setReadingOcr] = useState(false);
+  const [slicing, setSlicing] = useState(false);
+  const [testingSfx, setTestingSfx] = useState(false);
   const [voiceModalTurnIdx, setVoiceModalTurnIdx] = useState<number | null>(null);
   const [syncAcrossEpisode, setSyncAcrossEpisode] = useState(true);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -130,6 +156,8 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     return Array.from(groups.entries());
   }, [voices]);
 
+  const activeSfxList = sfxOptions.length > 0 ? sfxOptions : DEFAULT_SFX_OPTIONS;
+
   if (!shot) {
     return (
       <aside className="flex h-full w-72 shrink-0 items-center justify-center border-l bg-studio-surface p-5 text-center text-xs text-studio-muted">
@@ -139,6 +167,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   }
 
   const turns = parseTurns(shot.dialogue, shot.voice_preset);
+  const currentSfx: SfxCue = shot.sfx ?? "auto";
 
   const update = <K extends keyof Shot>(key: K, value: Shot[K]) => {
     onChangeShot({ ...shot, [key]: value });
@@ -156,6 +185,11 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const handleVoiceChange = (turnIdx: number, newPreset: VoicePresetId) => {
     const oldPreset = turns[turnIdx]?.preset ?? shot.voice_preset;
     if (oldPreset === newPreset) return;
+
+    // If this shot has a character speaker name, also save to Series Voice Bible
+    if (turnIdx === 0 && shot.speaker_name.trim()) {
+      onSaveVoiceBibleEntry(shot.speaker_name.trim(), newPreset);
+    }
 
     if (!syncAcrossEpisode) {
       const next = turns.map((t, i) => (i === turnIdx ? { ...t, preset: newPreset } : t));
@@ -189,15 +223,16 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
 
     onUpdateEpisode({ shots: nextShots });
     setSyncNotice(
-      updatedPanels > 1
-        ? `Synced across ${updatedPanels} panels`
-        : "Updated on this panel"
+      updatedPanels > 1 ? `Synced across ${updatedPanels} panels` : "Updated on this panel"
     );
     window.setTimeout(() => setSyncNotice(null), 3000);
   };
 
   const playVoiceSample = async (text: string, preset: VoicePresetId, key: string) => {
-    const spoken = text.trim() || SAMPLE_LINES[preset] || "Every seal on this door was broken from the inside.";
+    const spoken =
+      text.trim() ||
+      SAMPLE_LINES[preset] ||
+      "Every seal on this door was broken from the inside.";
     setPreviewKey(key);
     try {
       const blob = await api.previewVoice(spoken, preset, episode.voice_engine ?? "local");
@@ -209,6 +244,23 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
       alert(err instanceof Error ? err.message : "Voice preview failed");
     } finally {
       setPreviewKey(null);
+    }
+  };
+
+  const playSfxSample = async () => {
+    const cueToPlay: SfxCue =
+      currentSfx === "auto" || currentSfx === "none" ? "sword_slash" : currentSfx;
+    setTestingSfx(true);
+    try {
+      const blob = await api.previewSfx(cueToPlay);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "SFX preview failed");
+    } finally {
+      setTestingSfx(false);
     }
   };
 
@@ -224,6 +276,31 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     }
   };
 
+  const handleReslicePanel = async () => {
+    setSlicing(true);
+    try {
+      const beforeCount = episode.shots.length;
+      const updatedEp = await api.resliceShot(episode.id, shot.id);
+      onEpisodeReplaced(updatedEp);
+      if (updatedEp.shots.length > beforeCount) {
+        setSyncNotice(`Sliced into ${updatedEp.shots.length - beforeCount + 1} panels!`);
+      } else {
+        setSyncNotice("Already a single panel");
+      }
+      window.setTimeout(() => setSyncNotice(null), 3000);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Re-slice failed");
+    } finally {
+      setSlicing(false);
+    }
+  };
+
+  const inVoiceBible =
+    shot.speaker_name.trim().length > 0 &&
+    Object.keys(voiceBible).some(
+      (k) => k.trim().toLowerCase() === shot.speaker_name.trim().toLowerCase()
+    );
+
   return (
     <aside className="flex h-full w-72 shrink-0 flex-col border-l bg-studio-surface">
       <div className="flex-1 space-y-3.5 overflow-y-auto p-3">
@@ -233,7 +310,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             <label className="text-xs font-semibold text-studio-ink">
               Voices &amp; Dialogue
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setVoiceModalTurnIdx(0)}
@@ -241,7 +318,17 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                 title="Browse & test all 15 male, female, young, elder & monster voices"
               >
                 <Users className="h-3 w-3" />
-                All Voices
+                Voices
+              </button>
+              <button
+                type="button"
+                disabled={slicing}
+                onClick={handleReslicePanel}
+                className="flex items-center gap-0.5 text-[11px] text-studio-cobalt hover:underline disabled:opacity-40"
+                title="Auto-slice this tall vertical webtoon strip into separate panels"
+              >
+                <Scissors className="h-3 w-3" />
+                {slicing ? "..." : "Slice"}
               </button>
               <button
                 type="button"
@@ -253,6 +340,35 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                 {readingOcr ? "..." : "OCR"}
               </button>
             </div>
+          </div>
+
+          {/* Character Name + Save to Series Voice Bible */}
+          <div className="mb-2 flex items-center gap-1">
+            <input
+              type="text"
+              placeholder="Character name (e.g. Jin, Hana)..."
+              value={shot.speaker_name}
+              onChange={(e) => update("speaker_name", e.target.value)}
+              className="min-w-0 flex-1 rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+            />
+            <button
+              type="button"
+              disabled={!shot.speaker_name.trim()}
+              onClick={() => {
+                onSaveVoiceBibleEntry(shot.speaker_name.trim(), shot.voice_preset);
+                setSyncNotice(`Saved ${shot.speaker_name.trim()} to Voice Bible`);
+                window.setTimeout(() => setSyncNotice(null), 3000);
+              }}
+              title="Lock this character's voice in the Series Voice Bible for all future episodes"
+              className={`flex items-center gap-0.5 rounded border px-1.5 py-1 text-[10px] font-medium disabled:opacity-35 ${
+                inVoiceBible
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : "bg-studio-elevated text-studio-muted hover:text-studio-ink"
+              }`}
+            >
+              <BookMarked className="h-3 w-3" />
+              {inVoiceBible ? "Saved" : "Bible"}
+            </button>
           </div>
 
           <div className="mb-2 flex items-center justify-between text-[10px]">
@@ -370,39 +486,80 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           </div>
         </div>
 
-        {/* 3. Camera & Transition */}
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="mb-1 block text-[11px] text-studio-muted">Camera</label>
+        {/* 3. Sound Effect (SFX) Layer */}
+        <div className="border-t pt-3">
+          <label className="mb-1 block text-[11px] font-semibold text-studio-ink">
+            Sound Effect (SFX)
+          </label>
+          <div className="flex items-center gap-1.5">
             <select
-              value={shot.camera_move}
-              onChange={(e) => update("camera_move", e.target.value as CameraMove)}
-              className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+              value={currentSfx}
+              onChange={(e) => update("sfx", e.target.value as SfxCue)}
+              className="min-w-0 flex-1 rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
             >
-              {CAMERA_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
+              {activeSfxList.map((opt) => (
+                <option key={opt.id} value={opt.id}>
                   {opt.label}
                 </option>
               ))}
             </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-[11px] text-studio-muted">Transition</label>
-            <select
-              value={shot.transition}
-              onChange={(e) => update("transition", e.target.value as TransitionType)}
-              className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+            <button
+              type="button"
+              disabled={testingSfx || currentSfx === "none"}
+              onClick={playSfxSample}
+              title="Audition this anime sound effect"
+              className="rounded-md border bg-studio-elevated p-1.5 text-amber-400 hover:bg-studio-border disabled:opacity-35"
             >
-              {TRANSITION_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              <Volume2 className={`h-3.5 w-3.5 ${testingSfx ? "animate-pulse" : ""}`} />
+            </button>
           </div>
         </div>
 
-        {/* 4. Subtitles / Captions (OFF by default) */}
+        {/* 4. Camera, Transition & Emotion Pacing */}
+        <div className="space-y-2 border-t pt-3">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="mb-1 block text-[11px] text-studio-muted">Camera</label>
+              <select
+                value={shot.camera_move}
+                onChange={(e) => update("camera_move", e.target.value as CameraMove)}
+                className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+              >
+                {CAMERA_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-studio-muted">Transition</label>
+              <select
+                value={shot.transition}
+                onChange={(e) => update("transition", e.target.value as TransitionType)}
+                className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+              >
+                {TRANSITION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <label className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted">
+            <span>Auto-Emotion Pacing</span>
+            <input
+              type="checkbox"
+              checked={episode.auto_emotion_pacing ?? true}
+              onChange={(e) => onUpdateEpisode({ auto_emotion_pacing: e.target.checked })}
+              className="accent-studio-cobalt"
+            />
+          </label>
+        </div>
+
+        {/* 5. Subtitles / Captions (OFF by default) */}
         <div className="border-t pt-3">
           <div className="mb-1.5 flex items-center justify-between">
             <label className="text-[11px] font-semibold text-studio-ink">Captions</label>
@@ -431,7 +588,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           )}
         </div>
 
-        {/* 5. Background Music Mood & Volume */}
+        {/* 6. Background Music Mood & Volume */}
         <div className="border-t pt-3">
           <div className="mb-1.5 flex items-center justify-between">
             <label className="text-[11px] font-semibold text-studio-ink">Background Music</label>

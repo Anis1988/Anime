@@ -219,10 +219,18 @@ def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int
         z = "1.18"
         x = "iw/2-(iw/zoom/2)"
         y = f"(ih-ih/zoom)*(on/{f})"
+    elif move == "webtoon_pan_down":
+        z = "1.30"
+        x = "iw/2-(iw/zoom/2)"
+        y = f"(ih-ih/zoom)*(on/{f})"
     elif move == "action_shake":
         z = "1.12"
         x = "iw/2-(iw/zoom/2)+10*sin(on*1.9)"
         y = "ih/2-(ih/zoom/2)+8*cos(on*2.3)"
+    elif move == "punch_zoom_shake":
+        z = f"min(1.0+0.34*pow(on/{f}\\,0.45)\\,1.36)"
+        x = "iw/2-(iw/zoom/2)+14*sin(on*2.5)*exp(-on/12)"
+        y = "ih/2-(ih/zoom/2)+10*cos(on*2.8)*exp(-on/12)"
     else:  # static
         z = "1.02"
         x = "iw/2-(iw/zoom/2)"
@@ -566,12 +574,30 @@ def render_episode(
                 voice_engine=episode.voice_engine,
             )
 
-        sfx_path = generate_scene_sfx(scene_mood, work_dir / f"sfx_{idx:04d}.wav")
+        sfx_path = generate_scene_sfx(
+            scene_mood,
+            work_dir / f"sfx_{idx:04d}.wav",
+            sfx=shot.sfx,
+            dialogue=shot.dialogue,
+        )
 
-        effective_duration = shot.duration_sec
+        # Emotion-aware pacing: tighter cuts on action/battle, warmer holds on emotional beats
+        pause_sec = shot.pause_after_sec
+        base_dur = shot.duration_sec
+        tail_pad = 0.35
+        if episode.auto_emotion_pacing:
+            if scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
+                pause_sec = max(0.15, shot.pause_after_sec * 0.55)
+                base_dur = min(shot.duration_sec, 2.8)
+                tail_pad = 0.20
+            elif scene_mood in ("emotional", "dramatic"):
+                pause_sec = shot.pause_after_sec + 0.25
+                tail_pad = 0.45
+
+        effective_duration = base_dur
         if voice_path and voice_path.exists():
             audio_dur = probe_audio_duration(voice_path)
-            effective_duration = max(shot.duration_sec, audio_dur + shot.pause_after_sec + 0.35)
+            effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
         timeline_entries.append((shot, cursor_sec, cursor_sec + effective_duration))
         cursor_sec += effective_duration
@@ -613,8 +639,8 @@ def render_episode(
         if shot.transition == "dip_to_black":
             fade_out_start = max(0.0, effective_duration - 0.35)
             vfilters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
-        elif shot.transition == "flash_white" or shot.vfx == "impact_flash":
-            vfilters.append("fade=t=in:st=0:d=0.22:color=white")
+        elif shot.transition == "flash_white" or shot.vfx == "impact_flash" or shot.camera_move == "punch_zoom_shake":
+            vfilters.append("fade=t=in:st=0:d=0.20:color=white")
         elif shot.transition == "crossfade":
             vfilters.append("fade=t=in:st=0:d=0.28")
 
@@ -887,3 +913,227 @@ def build_youtube_chapters(timeline_entries: list[tuple[Shot, float, float]]) ->
             else:
                 lines.append(f"{stamp} {marker}")
     return "\n".join(lines)
+
+
+def render_shot_preview(
+    episode: Episode,
+    shot: Shot,
+    panels_dir: Path,
+    bgm_dir: Path,
+    work_dir: Path,
+    out_mp4: Path,
+) -> Path:
+    """
+    Fast single-panel instant preview (~1-2s at 720p): renders the selected shot
+    with its exact anime style, camera move, VFX, voice, SFX, BGM mood, and
+    optional subtitle so the creator can audition timing before full render.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    target_w, target_h = (720, 1280) if episode.aspect_ratio == "9:16" else (1280, 720)
+    fps = episode.fps
+
+    scene_mood = detect_scene_mood(
+        shot.dialogue,
+        shot.voice_preset,
+        vfx=shot.vfx,
+        camera_move=shot.camera_move,
+    )
+    voice_path: Optional[Path] = None
+    if shot.dialogue.strip():
+        voice_path = synthesize_sync(
+            shot.dialogue,
+            shot.voice_preset,
+            work_dir / "preview_voice.wav",
+            vfx=shot.vfx,
+            camera_move=shot.camera_move,
+            voice_engine=episode.voice_engine,
+        )
+
+    sfx_path = generate_scene_sfx(
+        scene_mood,
+        work_dir / "preview_sfx.wav",
+        sfx=shot.sfx,
+        dialogue=shot.dialogue,
+    )
+
+    pause_sec = shot.pause_after_sec
+    base_dur = shot.duration_sec
+    tail_pad = 0.35
+    if episode.auto_emotion_pacing:
+        if scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
+            pause_sec = max(0.15, shot.pause_after_sec * 0.55)
+            base_dur = min(shot.duration_sec, 2.8)
+            tail_pad = 0.20
+        elif scene_mood in ("emotional", "dramatic"):
+            pause_sec = shot.pause_after_sec + 0.25
+            tail_pad = 0.45
+
+    effective_duration = base_dur
+    if voice_path and voice_path.exists():
+        effective_duration = max(base_dur, probe_audio_duration(voice_path) + pause_sec + tail_pad)
+
+    styled_frame = work_dir / "preview_styled.png"
+    prepare_styled_frame(
+        panels_dir / shot.image_filename,
+        styled_frame,
+        target_w,
+        target_h,
+        episode.anime_style,
+        shot.vfx,
+    )
+
+    frames = max(int(round(effective_duration * fps)), fps)
+    zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
+    vfilters = [zp]
+    if shot.transition == "dip_to_black":
+        fade_out_start = max(0.0, effective_duration - 0.35)
+        vfilters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
+    elif shot.transition == "flash_white" or shot.vfx == "impact_flash" or shot.camera_move == "punch_zoom_shake":
+        vfilters.append("fade=t=in:st=0:d=0.20:color=white")
+    elif shot.transition == "crossfade":
+        vfilters.append("fade=t=in:st=0:d=0.28")
+
+    sub_png: Optional[Path] = None
+    if episode.burn_subtitles and shot.dialogue.strip():
+        sub_png = render_subtitle_overlay_png(
+            shot.speaker_name,
+            shot.dialogue,
+            target_w,
+            target_h,
+            work_dir / "preview_sub.png",
+            subtitle_style=episode.subtitle_style,
+        )
+
+    bgm_vol = max(0.0, min(episode.bgm_volume, 0.8))
+    bgm_path: Optional[Path] = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
+    if not (bgm_path and bgm_path.exists()):
+        bgm_path = (
+            _generate_mood_bgm(episode.bgm_mood, episode.anime_style, effective_duration, work_dir / "preview_bgm.wav")
+            if bgm_vol > 0.005
+            else None
+        )
+    elif bgm_vol <= 0.005:
+        bgm_path = None
+
+    cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
+    has_voice = bool(voice_path and voice_path.exists())
+    if has_voice:
+        cmd.extend(["-i", str(voice_path)])
+    else:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+
+    next_idx = 2
+    audio_inputs = []
+    af_steps = []
+    if has_voice:
+        af_steps.append(f"[1:a]apad=whole_dur={effective_duration:.3f}[vox]")
+        audio_inputs.append("[vox]")
+    else:
+        af_steps.append(f"[1:a]atrim=duration={effective_duration:.3f}[sil]")
+        audio_inputs.append("[sil]")
+
+    if sfx_path and sfx_path.exists():
+        sfx_idx = next_idx
+        next_idx += 1
+        cmd.extend(["-i", str(sfx_path)])
+        sfx_vol = 0.34 if scene_mood == "monster" else 0.28
+        af_steps.append(f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[sfx]")
+        audio_inputs.append("[sfx]")
+
+    if bgm_path and bgm_path.exists():
+        bgm_idx = next_idx
+        next_idx += 1
+        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+        af_steps.append(f"[{bgm_idx}:a]volume={bgm_vol * 0.75:.2f},atrim=duration={effective_duration:.3f}[bgm]")
+        audio_inputs.append("[bgm]")
+
+    if len(audio_inputs) > 1:
+        af_steps.append(f"{''.join(audio_inputs)}amix=inputs={len(audio_inputs)}:duration=first:normalize=0[aout]")
+    else:
+        af_steps.append(f"{audio_inputs[0]}anull[aout]")
+
+    vf_core = ",".join(vfilters)
+    if sub_png and sub_png.exists():
+        sub_idx = next_idx
+        next_idx += 1
+        cmd.extend(["-i", str(sub_png)])
+        vf_part = f"[0:v]{vf_core}[base];[base][{sub_idx}:v]overlay=0:0,format=yuv420p[vout]"
+    else:
+        vf_part = f"[0:v]{vf_core},format=yuv420p[vout]"
+
+    fc = f"{vf_part};{';'.join(af_steps)}"
+    cmd.extend(
+        [
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-t",
+            f"{effective_duration:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "21",
+            "-movflags",
+            "+faststart",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(out_mp4),
+        ]
+    )
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"Single-panel preview failed: {res.stderr[-400:]}")
+    return out_mp4
+
+
+def render_shorts_hook(
+    episode: Episode,
+    panels_dir: Path,
+    bgm_dir: Path,
+    work_dir: Path,
+    output_dir: Path,
+    max_panels: int = 5,
+    burn_captions: bool = True,
+) -> Path:
+    """
+    One-click YouTube Shorts (9:16 vertical 1080x1920) hook renderer:
+    Picks up to max_panels high-impact panels from the episode, turns on bold
+    captions if requested, and masters a punchy vertical Shorts MP4.
+    """
+    if not episode.shots:
+        raise ValueError("Add at least one panel before creating a Shorts hook.")
+
+    dialogue_shots = [s for s in episode.shots if s.dialogue.strip()]
+    picked = (dialogue_shots[:max_panels] if len(dialogue_shots) >= 2 else episode.shots[:max_panels])
+    shorts_ep = episode.model_copy(
+        update={
+            "aspect_ratio": "9:16",
+            "resolution": "1080p",
+            "burn_subtitles": burn_captions,
+            "shots": picked,
+        }
+    )
+    outputs = render_episode(
+        episode=shorts_ep,
+        panels_dir=panels_dir,
+        bgm_dir=bgm_dir,
+        work_dir=work_dir,
+        output_dir=work_dir,
+    )
+    target_mp4 = output_dir / f"episode_{episode.number:02d}_{episode.id[:6]}_shorts_9x16.mp4"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    outputs["video_path"].replace(target_mp4)
+    return target_mp4

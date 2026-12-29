@@ -94,6 +94,21 @@ def slice_manhwa_strip(
         min_span=min_panel_height,
     )
 
+    # Secondary pass: detect colored/gradient webtoon gutters via low vertical edge energy (Sobel)
+    if len(row_spans) <= 1 and height > int(width * 1.4):
+        sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        sobel_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        edge_mag = np.sqrt(sobel_x**2 + sobel_y**2)
+        row_edge_energy = np.mean(edge_mag, axis=1)
+        edge_spans = _find_content_spans(
+            row_edge_energy,
+            std_threshold=6.5,
+            min_gutter=max(min_gutter_height, 20),
+            min_span=min_panel_height,
+        )
+        if len(edge_spans) > len(row_spans):
+            row_spans = edge_spans
+
     # Fallback: if no gutters found on an extra-tall strip, split into clean vertical chunks
     if not row_spans:
         if height > int(width * 2.0):

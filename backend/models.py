@@ -17,7 +17,9 @@ CameraMove = Literal[
     "pan_left",
     "pan_right",
     "vertical_reveal",
+    "webtoon_pan_down",
     "action_shake",
+    "punch_zoom_shake",
     "dramatic_zoom",
     "static",
 ]
@@ -25,6 +27,18 @@ CameraMove = Literal[
 TransitionType = Literal["cut", "crossfade", "flash_white", "dip_to_black"]
 
 VfxOverlay = Literal["none", "speed_lines", "impact_flash", "vignette", "letterbox"]
+
+SfxCue = Literal[
+    "auto",
+    "none",
+    "sword_slash",
+    "heavy_impact",
+    "whoosh",
+    "dramatic_boom",
+    "monster_roar",
+    "sparkle_chime",
+    "heartbeat",
+]
 
 AspectRatio = Literal["16:9", "9:16"]
 
@@ -63,6 +77,7 @@ class Shot(BaseModel):
     camera_move: CameraMove = "push_in"
     transition: TransitionType = "cut"
     vfx: VfxOverlay = "none"
+    sfx: SfxCue = "auto"
     speaker_name: str = ""
     voice_preset: VoicePresetId = "narrator"
     dialogue: str = ""
@@ -84,6 +99,8 @@ class Episode(BaseModel):
     bgm_mood: BgmMood = "auto"
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
+    auto_emotion_pacing: bool = True
+    thumbnail_shot_id: Optional[str] = None
     shots: list[Shot] = Field(default_factory=list)
     last_render_video_url: Optional[str] = None
     last_render_srt_url: Optional[str] = None
@@ -92,12 +109,15 @@ class Episode(BaseModel):
     last_thumb_path: Optional[str] = None
     last_srt_path: Optional[str] = None
     last_render_elapsed_sec: Optional[float] = None
+    last_shorts_video_url: Optional[str] = None
+    last_shorts_path: Optional[str] = None
 
 
 class SeriesProject(BaseModel):
     id: str = "default-series"
     title: str = "Untitled Manhwa Adaptation"
     description: str = "2D Anime adaptation produced with AniForge Studio."
+    voice_bible: dict[str, VoicePresetId] = Field(default_factory=dict)
     episodes: list[Episode] = Field(default_factory=list)
 
 
@@ -127,3 +147,16 @@ class VoicePreviewRequest(BaseModel):
     text: str
     voice_preset: VoicePresetId = "narrator"
     voice_engine: VoiceEngine = "local"
+
+
+class SfxPreviewRequest(BaseModel):
+    sfx: SfxCue = "sword_slash"
+
+
+class ThumbnailSelectRequest(BaseModel):
+    shot_id: str
+
+
+class ShortsRenderRequest(BaseModel):
+    max_panels: int = Field(default=5, ge=1, le=12)
+    burn_captions: bool = True

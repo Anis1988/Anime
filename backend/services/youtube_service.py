@@ -22,13 +22,23 @@ def generate_youtube_thumbnail(
 ) -> Path:
     """
     Create a high-contrast 1280x720 YouTube anime thumbnail from the episode's
-    hero panel with the selected 2D anime style and crisp episode typography.
+    selected thumbnail_shot_id (or hero first panel) with 2D anime styling.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     w, h = 1280, 720
 
+    hero_shot = None
     if episode.shots:
-        hero_path = panels_dir / episode.shots[0].image_filename
+        if episode.thumbnail_shot_id:
+            hero_shot = next(
+                (s for s in episode.shots if s.id == episode.thumbnail_shot_id),
+                None,
+            )
+        if hero_shot is None:
+            hero_shot = episode.shots[0]
+
+    if hero_shot is not None:
+        hero_path = panels_dir / hero_shot.image_filename
         img = cv2.imread(str(hero_path))
     else:
         img = None
@@ -217,4 +227,86 @@ def upload_to_youtube_direct(
         "video_id": video_id,
         "youtube_url": f"https://www.youtube.com/watch?v={video_id}",
         "privacy_status": req.privacy_status,
+    }
+
+
+def generate_youtube_package(series_title: str, episode: Episode) -> dict[str, Any]:
+    """
+    Auto-generate a ready-to-publish YouTube title, SEO description with
+    00:00 chapter timestamps, and relevant tags based on the episode's panels.
+    """
+    style_labels = {
+        "shonen_vibrant": "Shonen 2D Anime",
+        "dark_seinen": "Dark Seinen Anime",
+        "ghibli_warm": "Warm 2D Anime",
+        "cyberpunk_neon": "Cyberpunk Anime",
+        "original": "Manhwa Motion Comic",
+    }
+    style_tag = style_labels.get(episode.anime_style, "2D Anime")
+
+    cursor = 0.0
+    chapter_lines: list[str] = ["00:00 Opening"]
+    speakers: list[str] = []
+    explicit_markers = sum(1 for s in episode.shots if s.chapter_marker.strip())
+
+    for idx, shot in enumerate(episode.shots):
+        sp = shot.speaker_name.strip()
+        if sp and sp not in speakers:
+            speakers.append(sp)
+        marker = shot.chapter_marker.strip()
+        mins, secs = divmod(int(cursor), 60)
+        stamp = f"{mins:02d}:{secs:02d}"
+        if marker:
+            if idx == 0:
+                chapter_lines[0] = f"00:00 {marker}"
+            else:
+                chapter_lines.append(f"{stamp} {marker}")
+        elif explicit_markers == 0 and idx > 0 and len(episode.shots) >= 4:
+            step = max(2, len(episode.shots) // 4)
+            if idx % step == 0:
+                label = f"{sp}'s Moment" if sp else f"Scene {len(chapter_lines) + 1}"
+                chapter_lines.append(f"{stamp} {label}")
+
+        word_count = len(shot.dialogue.split())
+        est_voice = (word_count / 2.6) if word_count > 0 else 0.0
+        cursor += max(shot.duration_sec, est_voice + shot.pause_after_sec + 0.35)
+
+    ep_title = episode.title.strip() or f"Episode {episode.number}"
+    clean_series = series_title.strip() or "Manhwa Adaptation"
+    title = f"{clean_series} — {ep_title} [{style_tag}]"[:100]
+
+    chapters_block = "\n".join(chapter_lines)
+    cast_line = f"\nFeaturing: {', '.join(speakers[:6])}\n" if speakers else "\n"
+    description = (
+        f"Watch {ep_title} of {clean_series}, adapted into {style_tag} with full voice acting, "
+        f"dynamic anime camera work, and broadcast-mastered audio.\n"
+        f"{cast_line}"
+        f"\nChapters:\n{chapters_block}\n\n"
+        f"Produced with AniForge Studio.\n"
+        f"#anime #manhwa #webtoon #2danimation #motioncomic"
+    )
+
+    tags = [
+        "anime",
+        "manhwa",
+        "webtoon",
+        "2d animation",
+        "motion comic",
+        style_tag.lower(),
+        f"episode {episode.number}",
+        clean_series.lower(),
+    ]
+    for sp in speakers[:4]:
+        tags.append(sp.lower())
+    dedup_tags: list[str] = []
+    for t in tags:
+        if t and t not in dedup_tags:
+            dedup_tags.append(t)
+
+    return {
+        "title": title,
+        "description": description,
+        "tags": dedup_tags,
+        "chapters": chapters_block,
+        "estimated_duration_sec": round(cursor, 1),
     }
