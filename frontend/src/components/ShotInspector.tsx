@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { BookMarked, Plus, RefreshCw, ScanText, Scissors, Users, Volume2, X } from "lucide-react";
 import { api } from "../api";
 import type {
+  AmbientVfx,
   BgmMood,
   CameraMove,
   Episode,
@@ -102,6 +103,15 @@ const VFX_OPTIONS: { value: VfxOverlay; label: string }[] = [
   { value: "vignette", label: "Vignette" },
   { value: "letterbox", label: "Letterbox" },
   { value: "impact_flash", label: "Flash" },
+];
+
+const AMBIENT_VFX_OPTIONS: { value: AmbientVfx; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "embers", label: "Fire Embers" },
+  { value: "rain", label: "Falling Rain" },
+  { value: "sakura", label: "Sakura Petals" },
+  { value: "snow", label: "Falling Snow" },
+  { value: "speed_pulse", label: "Speed Pulse" },
 ];
 
 const TRANSITION_OPTIONS: { value: TransitionType; label: string }[] = [
@@ -460,30 +470,62 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           </div>
         </div>
 
-        {/* 2. Effects (1-Click Pills) */}
-        <div className="border-t pt-3">
-          <label className="mb-1.5 block text-[11px] font-semibold text-studio-ink">
-            Panel Effect
-          </label>
-          <div className="flex flex-wrap gap-1">
-            {VFX_OPTIONS.map((opt) => {
-              const active = shot.vfx === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => update("vfx", opt.value)}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition ${
-                    active
-                      ? "bg-studio-cobalt text-white"
-                      : "border bg-studio-canvas text-studio-muted hover:text-studio-ink"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+        {/* 2. Effects (1-Click Pills) + Ambient Particles + 2.5D Parallax */}
+        <div className="space-y-2.5 border-t pt-3">
+          <div>
+            <label className="mb-1.5 block text-[11px] font-semibold text-studio-ink">
+              Panel Effect
+            </label>
+            <div className="flex flex-wrap gap-1">
+              {VFX_OPTIONS.map((opt) => {
+                const active = shot.vfx === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => update("vfx", opt.value)}
+                    className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? "bg-studio-cobalt text-white"
+                        : "border bg-studio-canvas text-studio-muted hover:text-studio-ink"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+
+          <div>
+            <label className="mb-1 block text-[11px] text-studio-muted">
+              Animated Particles
+            </label>
+            <select
+              value={shot.ambient_vfx ?? "none"}
+              onChange={(e) => update("ambient_vfx", e.target.value as AmbientVfx)}
+              className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
+            >
+              {AMBIENT_VFX_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <label
+            className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+            title="Splits foreground character from background so they move at different camera speeds"
+          >
+            <span>2.5D Depth Parallax</span>
+            <input
+              type="checkbox"
+              checked={Boolean(shot.parallax_25d)}
+              onChange={(e) => update("parallax_25d", e.target.checked)}
+              className="accent-studio-cobalt"
+            />
+          </label>
         </div>
 
         {/* 3. Sound Effect (SFX) Layer */}
@@ -515,7 +557,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           </div>
         </div>
 
-        {/* 4. Camera, Transition & Emotion Pacing */}
+        {/* 4. Camera, Transition & Performance */}
         <div className="space-y-2 border-t pt-3">
           <div className="grid grid-cols-2 gap-2">
             <div>
@@ -557,6 +599,19 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
               className="accent-studio-cobalt"
             />
           </label>
+
+          <label
+            className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted"
+            title="Use Apple Silicon VideoToolbox hardware H.264 encoder for faster renders"
+          >
+            <span>Apple HW Acceleration</span>
+            <input
+              type="checkbox"
+              checked={episode.use_hw_accel ?? true}
+              onChange={(e) => onUpdateEpisode({ use_hw_accel: e.target.checked })}
+              className="accent-studio-cobalt"
+            />
+          </label>
         </div>
 
         {/* 5. Subtitles / Captions (OFF by default) */}
@@ -574,17 +629,32 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             </label>
           </div>
           {episode.burn_subtitles && (
-            <select
-              value={episode.subtitle_style ?? "manga_ink"}
-              onChange={(e) =>
-                onUpdateEpisode({ subtitle_style: e.target.value as SubtitleStyle })
-              }
-              className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
-            >
-              <option value="manga_ink">Manga Style (No BG)</option>
-              <option value="anime_clean">Anime Clean (No BG)</option>
-              <option value="retro_gold">Retro Gold (No BG)</option>
-            </select>
+            <div className="space-y-2">
+              <select
+                value={episode.subtitle_style ?? "manga_ink"}
+                onChange={(e) =>
+                  onUpdateEpisode({ subtitle_style: e.target.value as SubtitleStyle })
+                }
+                className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+              >
+                <option value="manga_ink">Manga Style (No BG)</option>
+                <option value="anime_clean">Anime Clean (No BG)</option>
+                <option value="retro_gold">Retro Gold (No BG)</option>
+              </select>
+
+              <label
+                className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+                title="Highlights each spoken word in bold gold in 3-word karaoke chunks"
+              >
+                <span>Word-by-Word Pop Captions</span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(episode.word_captions)}
+                  onChange={(e) => onUpdateEpisode({ word_captions: e.target.checked })}
+                  className="accent-studio-vermilion"
+                />
+              </label>
+            </div>
           )}
         </div>
 

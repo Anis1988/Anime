@@ -1,43 +1,36 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import textwrap
 import wave
 from pathlib import Path
 from typing import Callable, Optional
 
-_AAC_ENCODER_CACHE: Optional[str] = None
-
-
-def _select_aac_encoder() -> str:
-    """Prefer macOS Apple AudioToolbox AAC (aac_at) for broadcast-grade YouTube audio."""
-    global _AAC_ENCODER_CACHE
-    if _AAC_ENCODER_CACHE is not None:
-        return _AAC_ENCODER_CACHE
-    try:
-        res = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        _AAC_ENCODER_CACHE = "aac_at" if "aac_at" in res.stdout else "aac"
-    except OSError:
-        _AAC_ENCODER_CACHE = "aac"
-    return _AAC_ENCODER_CACHE
-
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from models import AnimeStyle, BgmMood, CameraMove, Episode, Shot, SubtitleStyle, VfxOverlay
+from models import (
+    AmbientVfx,
+    AnimeStyle,
+    BgmMood,
+    CameraMove,
+    Episode,
+    Shot,
+    SubtitleStyle,
+    VfxOverlay,
+)
 from services.ocr_engine import strip_scene_headers_from_text
+from services.parallax_25d import split_foreground_background_25d
 from services.sound_fx import generate_scene_sfx
+from services.vfx_particles import get_or_build_ambient_overlay
 from services.voice_engine import (
     build_subtitles,
     detect_scene_mood,
@@ -45,6 +38,94 @@ from services.voice_engine import (
     strip_voice_tags_for_display,
     synthesize_sync,
 )
+
+_AAC_ENCODER_CACHE: Optional[str] = None
+_HW_VIDEO_ENCODER_CACHE: Optional[bool] = None
+
+SHOT_CACHE_DIR = Path(__file__).resolve().parent.parent / "storage" / "shot_cache"
+SHOT_CACHE_VERSION = "v2"
+
+
+def _ffmpeg_encoders_output() -> str:
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.stdout or ""
+    except OSError:
+        return ""
+
+
+def _select_aac_encoder() -> str:
+    """Prefer macOS Apple AudioToolbox AAC (aac_at) for broadcast-grade YouTube audio."""
+    global _AAC_ENCODER_CACHE
+    if _AAC_ENCODER_CACHE is not None:
+        return _AAC_ENCODER_CACHE
+    _AAC_ENCODER_CACHE = "aac_at" if "aac_at" in _ffmpeg_encoders_output() else "aac"
+    return _AAC_ENCODER_CACHE
+
+
+def _has_videotoolbox() -> bool:
+    """Detect Apple Silicon / macOS VideoToolbox hardware H.264 acceleration."""
+    global _HW_VIDEO_ENCODER_CACHE
+    if _HW_VIDEO_ENCODER_CACHE is not None:
+        return _HW_VIDEO_ENCODER_CACHE
+    _HW_VIDEO_ENCODER_CACHE = "h264_videotoolbox" in _ffmpeg_encoders_output()
+    return _HW_VIDEO_ENCODER_CACHE
+
+
+def _video_encode_args(
+    use_hw_accel: bool,
+    target_w: int,
+    fast_preview: bool = False,
+) -> list[list[str]]:
+    """
+    Return ordered candidate FFmpeg video encoder arg lists.
+    Tries Apple Silicon `h264_videotoolbox` first when enabled and available,
+    falling back seamlessly to software `libx264`.
+    """
+    sw_args = (
+        ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", "-pix_fmt", "yuv420p"]
+        if fast_preview
+        else ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
+    )
+    if use_hw_accel and _has_videotoolbox():
+        bitrate = "20M" if target_w >= 3000 else ("5M" if fast_preview else "9M")
+        hw_args = [
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            bitrate,
+            "-allow_sw",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        return [hw_args, sw_args]
+    return [sw_args]
+
+
+def _run_ffmpeg_with_video_fallback(
+    base_cmd: list[str],
+    tail_args: list[str],
+    out_path: Path,
+    use_hw_accel: bool,
+    target_w: int,
+    fast_preview: bool = False,
+) -> None:
+    """Execute an FFmpeg command, falling back from VideoToolbox to libx264 if needed."""
+    last_err = ""
+    for v_args in _video_encode_args(use_hw_accel, target_w, fast_preview=fast_preview):
+        cmd = [*base_cmd, *v_args, *tail_args, str(out_path)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1024:
+            return
+        last_err = res.stderr[-500:]
+        out_path.unlink(missing_ok=True)
+    raise RuntimeError(f"FFmpeg video encode failed: {last_err}")
 
 
 def get_target_dimensions(episode: Episode) -> tuple[int, int]:
@@ -160,7 +241,7 @@ def prepare_styled_frame(
     target_h: int,
     style: AnimeStyle,
     vfx: VfxOverlay,
-) -> Path:
+) -> tuple[Path, np.ndarray]:
     """
     Create an oversampled canvas (1.25x target resolution) with a blurred
     ambient anime backdrop + sharp centered/fitted 2D-styled panel so FFmpeg
@@ -190,49 +271,79 @@ def prepare_styled_frame(
     final_frame = apply_vfx_overlay(bg, vfx)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), final_frame)
-    return out_path
+    return out_path, final_frame
 
 
-def _camera_zoompan_expr(move: CameraMove, frames: int, w: int, h: int, fps: int) -> str:
+def _camera_zoompan_expr(
+    move: CameraMove,
+    frames: int,
+    w: int,
+    h: int,
+    fps: int,
+    depth_scale: float = 1.0,
+) -> str:
+    """
+    Build an FFmpeg zoompan expression for the requested camera move.
+    `depth_scale` (< 1.0 for background, > 1.0 for foreground) drives 2.5D parallax.
+    """
     f = max(frames, 1)
+    ds = max(0.35, min(depth_scale, 1.65))
+
     if move == "push_in":
-        z = f"min(1.0+0.18*on/{f}\\,1.22)"
+        delta = 0.18 * ds
+        z = f"min(1.0+{delta:.3f}*on/{f}\\,{1.04 + delta:.3f})"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "pull_out":
-        z = f"max(1.20-0.18*on/{f}\\,1.0)"
+        delta = 0.18 * ds
+        start_z = 1.02 + delta
+        z = f"max({start_z:.3f}-{delta:.3f}*on/{f}\\,1.0)"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "dramatic_zoom":
-        z = f"min(1.0+0.32*pow(on/{f}\\,0.65)\\,1.35)"
+        delta = 0.30 * ds
+        z = f"min(1.0+{delta:.3f}*pow(on/{f}\\,0.65)\\,{1.05 + delta:.3f})"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif move == "pan_left":
-        z = "1.16"
+        z_val = 1.08 + 0.08 * ds
+        z = f"{z_val:.3f}"
         x = f"(iw-iw/zoom)*(1-on/{f})"
         y = "ih/2-(ih/zoom/2)"
     elif move == "pan_right":
-        z = "1.16"
+        z_val = 1.08 + 0.08 * ds
+        z = f"{z_val:.3f}"
         x = f"(iw-iw/zoom)*(on/{f})"
         y = "ih/2-(ih/zoom/2)"
     elif move == "vertical_reveal":
-        z = "1.18"
+        z_val = 1.10 + 0.08 * ds
+        z = f"{z_val:.3f}"
         x = "iw/2-(iw/zoom/2)"
         y = f"(ih-ih/zoom)*(on/{f})"
     elif move == "webtoon_pan_down":
-        z = "1.30"
+        z_val = 1.16 + 0.14 * ds
+        z = f"{z_val:.3f}"
         x = "iw/2-(iw/zoom/2)"
         y = f"(ih-ih/zoom)*(on/{f})"
     elif move == "action_shake":
-        z = "1.12"
-        x = "iw/2-(iw/zoom/2)+10*sin(on*1.9)"
-        y = "ih/2-(ih/zoom/2)+8*cos(on*2.3)"
+        amp_x = 10.0 * ds
+        amp_y = 8.0 * ds
+        z = f"{1.06 + 0.06 * ds:.3f}"
+        x = f"iw/2-(iw/zoom/2)+{amp_x:.1f}*sin(on*1.9)"
+        y = f"ih/2-(ih/zoom/2)+{amp_y:.1f}*cos(on*2.3)"
     elif move == "punch_zoom_shake":
-        z = f"min(1.0+0.34*pow(on/{f}\\,0.45)\\,1.36)"
-        x = "iw/2-(iw/zoom/2)+14*sin(on*2.5)*exp(-on/12)"
-        y = "ih/2-(ih/zoom/2)+10*cos(on*2.8)*exp(-on/12)"
-    else:  # static
-        z = "1.02"
+        delta = 0.32 * ds
+        amp_x = 14.0 * ds
+        amp_y = 10.0 * ds
+        z = f"min(1.0+{delta:.3f}*pow(on/{f}\\,0.45)\\,{1.04 + delta:.3f})"
+        x = f"iw/2-(iw/zoom/2)+{amp_x:.1f}*sin(on*2.5)*exp(-on/12)"
+        y = f"ih/2-(ih/zoom/2)+{amp_y:.1f}*cos(on*2.8)*exp(-on/12)"
+    else:  # static (gentle breathing parallax if 2.5D enabled)
+        if abs(ds - 1.0) > 0.05:
+            delta = 0.06 * ds
+            z = f"min(1.0+{delta:.3f}*on/{f}\\,{1.02 + delta:.3f})"
+        else:
+            z = "1.02"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
 
@@ -274,7 +385,6 @@ def _generate_mood_bgm(
     right = np.zeros(n_samples, dtype=np.float32)
 
     if mood == "shonen_action":
-        # Heroic Em -> C -> D -> Bm anime progression (4s per chord) with subtle driving pulse
         chords = [
             (82.41, 164.81, 246.94, 329.63, 392.00),
             (65.41, 130.81, 196.00, 261.63, 329.63),
@@ -296,7 +406,6 @@ def _generate_mood_bgm(
             left[s0:s1] += seg
             right[s0:s1] += np.roll(seg, int(sr * 0.009))
     elif mood == "emotional_piano":
-        # Lush Cmaj9 -> Am7 -> Fmaj7 -> G6 warm arpeggiated electric piano + soft pad
         chords = [
             (130.81, 196.00, 246.94, 293.66, 329.63),
             (110.00, 164.81, 196.00, 261.63, 329.63),
@@ -311,12 +420,10 @@ def _generate_mood_bgm(
             seg_l = np.zeros(s1 - s0, dtype=np.float32)
             seg_r = np.zeros(s1 - s0, dtype=np.float32)
             for ni, f in enumerate(notes):
-                # Soft pad foundation
                 pad_env = np.maximum(0.0, np.sin(np.pi * np.clip(tt / max(tt[-1], 0.1), 0.0, 1.0))) ** 0.5
                 tone = 0.08 * pad_env * np.sin(2.0 * np.pi * f * tt)
                 seg_l += tone
                 seg_r += tone
-                # Gentle staggered piano pluck
                 onset = ni * 0.45
                 rel_t = np.maximum(0.0, tt - onset)
                 active = (tt >= onset).astype(np.float32)
@@ -328,7 +435,6 @@ def _generate_mood_bgm(
             left[s0:s1] += seg_l
             right[s0:s1] += seg_r
     else:
-        # dark_fantasy: brooding Dm -> Bb -> Gm -> A7sus4 cello & dark strings
         chords = [
             (73.42, 146.83, 220.00, 261.63, 349.23),
             (58.27, 116.54, 174.61, 233.08, 293.66),
@@ -374,6 +480,32 @@ def _generate_mood_bgm(
     return out_path
 
 
+def _load_subtitle_font(subtitle_style: SubtitleStyle, font_size: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, list[str]]:
+    if subtitle_style == "manga_ink":
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/ChalkboardSE.ttc",
+            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+        ]
+    elif subtitle_style == "retro_gold":
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]
+    else:
+        candidates = [
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ]
+    for fp in candidates:
+        try:
+            return ImageFont.truetype(fp, font_size), candidates
+        except OSError:
+            continue
+    return ImageFont.load_default(), candidates
+
+
 def render_subtitle_overlay_png(
     speaker: str,
     dialogue: str,
@@ -384,15 +516,11 @@ def render_subtitle_overlay_png(
 ) -> Path:
     """
     Render a transparent, background-free RGBA PNG subtitle overlay.
-    Supports manga_ink (bold comic/manga lettering with thick black ink stroke),
-    anime_clean (Crunchyroll-style bold white sans), and retro_gold (90s OVA yellow).
+    Supports manga_ink, anime_clean, and retro_gold.
     """
-    import re
-
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Strip inline [preset]/[emotion] tags and Chapter/Scene headers before burning into video
     clean_dialogue = strip_voice_tags_for_display(dialogue)
     clean_dialogue = strip_scene_headers_from_text(clean_dialogue)
     if not clean_dialogue:
@@ -402,11 +530,6 @@ def render_subtitle_overlay_png(
 
     if subtitle_style == "manga_ink":
         font_size = max(38, int(height * 0.046))
-        font_candidates = [
-            "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
-            "/System/Library/Fonts/Supplemental/ChalkboardSE.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Black.ttf",
-        ]
         text_fill = (255, 255, 255, 255)
         speaker_fill = (255, 214, 70, 255)
         stroke_w = max(5, int(font_size * 0.14))
@@ -415,23 +538,14 @@ def render_subtitle_overlay_png(
         max_chars = 32 if height > width else 50
     elif subtitle_style == "retro_gold":
         font_size = max(36, int(height * 0.044))
-        font_candidates = [
-            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        ]
         text_fill = (255, 228, 94, 255)
         speaker_fill = (255, 255, 255, 255)
         stroke_w = max(4, int(font_size * 0.12))
         shadow_offset = max(3, int(font_size * 0.07))
         body_text = clean_dialogue
         max_chars = 34 if height > width else 54
-    else:  # anime_clean
+    else:
         font_size = max(36, int(height * 0.044))
-        font_candidates = [
-            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        ]
         text_fill = (255, 255, 255, 255)
         speaker_fill = (255, 214, 70, 255)
         stroke_w = max(4, int(font_size * 0.11))
@@ -439,15 +553,7 @@ def render_subtitle_overlay_png(
         body_text = clean_dialogue
         max_chars = 34 if height > width else 54
 
-    font = None
-    for fp in font_candidates:
-        try:
-            font = ImageFont.truetype(fp, font_size)
-            break
-        except OSError:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
+    font, font_candidates = _load_subtitle_font(subtitle_style, font_size)
 
     speaker_label = (
         speaker.strip().upper()
@@ -462,7 +568,6 @@ def render_subtitle_overlay_png(
     bottom_margin = int(height * 0.06)
     top_y = height - bottom_margin - block_h
 
-    # Optional speaker tag floating cleanly above the subtitle (no box)
     if speaker_label:
         sp_font_size = max(24, int(font_size * 0.72))
         try:
@@ -490,7 +595,6 @@ def render_subtitle_overlay_png(
             stroke_fill=(0, 0, 0, 255),
         )
 
-    # Draw crisp ink-outlined subtitle lines directly on transparent canvas (ZERO background box)
     for i, line in enumerate(lines):
         bbox = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
         lw = bbox[2] - bbox[0]
@@ -518,6 +622,432 @@ def render_subtitle_overlay_png(
     return out_path
 
 
+def render_word_caption_overlays(
+    speaker: str,
+    dialogue: str,
+    width: int,
+    height: int,
+    speech_duration: float,
+    out_dir: Path,
+    prefix: str,
+    subtitle_style: SubtitleStyle = "manga_ink",
+) -> list[tuple[Path, float, float]]:
+    """
+    Generate timed CapCut/YouTube-Shorts-style word-by-word karaoke pop caption
+    RGBA PNG overlays in 3-word windows where the active spoken word glows gold
+    and slightly pops in scale.
+    Returns list of `(png_path, start_sec, end_sec)`.
+    """
+    clean_dialogue = strip_voice_tags_for_display(dialogue)
+    clean_dialogue = strip_scene_headers_from_text(clean_dialogue)
+    words = clean_dialogue.split()
+    if not words:
+        return []
+
+    is_vertical = height > width
+    base_font_size = max(44, int(height * (0.044 if is_vertical else 0.052)))
+    pop_font_size = int(base_font_size * 1.14)
+    base_font, font_candidates = _load_subtitle_font(subtitle_style, base_font_size)
+    pop_font, _ = _load_subtitle_font(subtitle_style, pop_font_size)
+
+    stroke_w = max(5, int(base_font_size * 0.14))
+    shadow_offset = max(4, int(base_font_size * 0.09))
+    highlight_fill = (255, 224, 64, 255)
+    normal_fill = (255, 255, 255, 255)
+    speaker_fill = (165, 180, 252, 255)
+
+    # Group into 3-word windows; keep total PNG overlays <= 14 per shot for fast FFmpeg graphs
+    win_size = 3
+    if len(words) > 14:
+        # Step through words in pairs when dialogue is long
+        step = max(2, math.ceil(len(words) / 14.0))
+    else:
+        step = 1
+
+    active_dur = max(0.6, speech_duration)
+    # Weight each word duration slightly by character length for natural speech sync
+    weights = [max(2, len(w)) for w in words]
+    total_w = float(sum(weights))
+    word_times: list[tuple[float, float]] = []
+    cur = 0.0
+    for w_len in weights:
+        dur = active_dur * (w_len / total_w)
+        word_times.append((cur, cur + dur))
+        cur += dur
+
+    speaker_label = speaker.strip().upper() if speaker.strip() else ""
+    sp_font_size = max(24, int(base_font_size * 0.62))
+    try:
+        sp_font = ImageFont.truetype(font_candidates[0], sp_font_size)
+    except OSError:
+        sp_font = base_font
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    overlays: list[tuple[Path, float, float]] = []
+    indices = list(range(0, len(words), step))
+
+    for k, word_idx in enumerate(indices):
+        win_idx = word_idx // win_size
+        w_start = win_idx * win_size
+        w_end = min(len(words), w_start + win_size)
+        window_words = words[w_start:w_end]
+        active_rel_start = word_idx - w_start
+        active_rel_end = min(len(window_words) - 1, active_rel_start + step - 1)
+
+        t_start = word_times[word_idx][0]
+        next_word_idx = indices[k + 1] if k + 1 < len(indices) else len(words)
+        t_end = word_times[next_word_idx - 1][1]
+
+        img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        display_words = [
+            w.upper() if subtitle_style == "manga_ink" else w for w in window_words
+        ]
+        gap = max(14, int(base_font_size * 0.34))
+
+        widths: list[int] = []
+        heights: list[int] = []
+        for wi, dw in enumerate(display_words):
+            is_hi = active_rel_start <= wi <= active_rel_end
+            fnt = pop_font if is_hi else base_font
+            bb = draw.textbbox((0, 0), dw, font=fnt, stroke_width=stroke_w)
+            widths.append(bb[2] - bb[0])
+            heights.append(bb[3] - bb[1])
+
+        total_line_w = sum(widths) + gap * max(0, len(display_words) - 1)
+        max_h = max(heights) if heights else base_font_size
+        y_center = int(height * (0.76 if is_vertical else 0.84))
+
+        if speaker_label:
+            sp_stroke = max(3, int(stroke_w * 0.7))
+            sp_bb = draw.textbbox((0, 0), speaker_label, font=sp_font, stroke_width=sp_stroke)
+            sp_w = sp_bb[2] - sp_bb[0]
+            sp_x = (width - sp_w) // 2
+            sp_y = y_center - max_h // 2 - int(sp_font_size * 1.45)
+            draw.text(
+                (sp_x + 2, sp_y + 2),
+                speaker_label,
+                fill=(0, 0, 0, 210),
+                font=sp_font,
+                stroke_width=sp_stroke,
+                stroke_fill=(0, 0, 0, 210),
+            )
+            draw.text(
+                (sp_x, sp_y),
+                speaker_label,
+                fill=speaker_fill,
+                font=sp_font,
+                stroke_width=sp_stroke,
+                stroke_fill=(0, 0, 0, 255),
+            )
+
+        x_cur = (width - total_line_w) // 2
+        for wi, dw in enumerate(display_words):
+            is_hi = active_rel_start <= wi <= active_rel_end
+            fnt = pop_font if is_hi else base_font
+            fill = highlight_fill if is_hi else normal_fill
+            ty = y_center - heights[wi] // 2 - (4 if is_hi else 0)
+            draw.text(
+                (x_cur + shadow_offset, ty + shadow_offset),
+                dw,
+                fill=(0, 0, 0, 225),
+                font=fnt,
+                stroke_width=stroke_w,
+                stroke_fill=(0, 0, 0, 225),
+            )
+            draw.text(
+                (x_cur, ty),
+                dw,
+                fill=fill,
+                font=fnt,
+                stroke_width=stroke_w,
+                stroke_fill=(0, 0, 0, 255),
+            )
+            x_cur += widths[wi] + gap
+
+        png_path = out_dir / f"{prefix}_w{k:02d}.png"
+        img.save(str(png_path), format="PNG")
+        overlays.append((png_path, t_start, t_end))
+
+    return overlays
+
+
+def _compute_shot_cache_key(
+    panel_src: Path,
+    voice_path: Optional[Path],
+    sfx_path: Optional[Path],
+    shot: Shot,
+    episode: Episode,
+    target_w: int,
+    target_h: int,
+    effective_duration: float,
+    use_xfade: bool,
+) -> str:
+    h = hashlib.sha256()
+    meta = {
+        "v": SHOT_CACHE_VERSION,
+        "w": target_w,
+        "h": target_h,
+        "fps": episode.fps,
+        "style": episode.anime_style,
+        "sub_style": episode.subtitle_style,
+        "burn_sub": episode.burn_subtitles,
+        "word_cap": episode.word_captions,
+        "hw": episode.use_hw_accel,
+        "vfx": shot.vfx,
+        "ambient_vfx": shot.ambient_vfx,
+        "parallax_25d": shot.parallax_25d,
+        "camera_move": shot.camera_move,
+        "transition": shot.transition,
+        "speaker": shot.speaker_name,
+        "dialogue": shot.dialogue,
+        "dur": round(effective_duration, 3),
+        "xfade": use_xfade,
+    }
+    h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
+    for fp in (panel_src, voice_path, sfx_path):
+        if fp and fp.exists():
+            h.update(fp.read_bytes())
+        else:
+            h.update(b"NONE")
+    return h.hexdigest()[:24]
+
+
+def _build_shot_video_filtergraph(
+    shot: Shot,
+    styled_frame: Path,
+    styled_bgr: np.ndarray,
+    work_dir: Path,
+    prefix: str,
+    target_w: int,
+    target_h: int,
+    fps: int,
+    effective_duration: float,
+    speech_duration: float,
+    burn_subtitles: bool,
+    word_captions: bool,
+    subtitle_style: SubtitleStyle,
+    skip_transition_fades: bool,
+    cmd: list[str],
+    next_idx: int,
+) -> tuple[str, int, list[Path]]:
+    """
+    Build the video portion of the FFmpeg filtergraph for a single shot:
+    - Standard 2D zoompan OR 2.5D foreground/background depth parallax
+    - Optional animated ambient particle overlay (screen blend)
+    - Optional static subtitle OR timed word-by-word pop captions
+    Returns `(video_filter_str_producing_[vout], updated_next_idx, temp_files_to_clean)`.
+    """
+    temp_files: list[Path] = []
+    frames = max(int(round(effective_duration * fps)), fps)
+    v_steps: list[str] = []
+
+    if shot.parallax_25d:
+        bg_path = work_dir / f"{prefix}_bg25d.png"
+        fg_path = work_dir / f"{prefix}_fg25d.png"
+        split_foreground_background_25d(styled_bgr, bg_path, fg_path)
+        temp_files.extend([bg_path, fg_path])
+
+        bg_idx = next_idx
+        fg_idx = next_idx + 1
+        next_idx += 2
+        cmd.extend(["-i", str(bg_path), "-i", str(fg_path)])
+
+        bg_zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps, depth_scale=0.60)
+        fg_zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps, depth_scale=1.35)
+        v_steps.append(
+            f"[{bg_idx}:v]{bg_zp},format=rgba[p_bg];"
+            f"[{fg_idx}:v]split[fg_c][fg_a];"
+            f"[fg_c]{fg_zp},format=rgba[p_fg_c];"
+            f"[fg_a]alphaextract,{fg_zp},format=gray[p_fg_a];"
+            f"[p_fg_c][p_fg_a]alphamerge[p_fg];"
+            f"[p_bg][p_fg]overlay=0:0:shortest=1[v_cam]"
+        )
+        cur_label = "[v_cam]"
+    else:
+        zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
+        v_steps.append(f"[0:v]{zp}[v_cam]")
+        cur_label = "[v_cam]"
+
+    # Transition & impact fades (skip fade-in when overlapping xfade handles the boundary)
+    fade_filters: list[str] = []
+    if not skip_transition_fades:
+        if shot.transition == "dip_to_black":
+            fade_out_start = max(0.0, effective_duration - 0.35)
+            fade_filters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
+        elif shot.transition == "flash_white":
+            fade_filters.append("fade=t=in:st=0:d=0.20:color=white")
+        elif shot.transition == "crossfade":
+            fade_filters.append("fade=t=in:st=0:d=0.28")
+    if shot.vfx == "impact_flash" or shot.camera_move == "punch_zoom_shake":
+        if not any("color=white" in f for f in fade_filters):
+            fade_filters.append("fade=t=in:st=0:d=0.18:color=white")
+
+    if fade_filters:
+        v_steps.append(f"{cur_label}{','.join(fade_filters)}[v_fade]")
+        cur_label = "[v_fade]"
+
+    # Animated ambient VFX particles (screen-blended loop)
+    if shot.ambient_vfx != "none":
+        vfx_mp4 = get_or_build_ambient_overlay(shot.ambient_vfx, target_w, target_h, fps=fps)
+        if vfx_mp4 and vfx_mp4.exists():
+            vfx_idx = next_idx
+            next_idx += 1
+            cmd.extend(["-stream_loop", "-1", "-i", str(vfx_mp4)])
+            v_steps.append(
+                f"[{vfx_idx}:v]trim=duration={effective_duration:.3f},setpts=PTS-STARTPTS,"
+                f"scale={target_w}:{target_h},format=yuv420p[vfx_s];"
+                f"{cur_label}format=yuv420p[v_pre_fx];"
+                f"[v_pre_fx][vfx_s]blend=all_mode=screen:shortest=1[v_fx]"
+            )
+            cur_label = "[v_fx]"
+
+    # Subtitles: dynamic word-by-word pop captions OR static ink subtitle overlay
+    if burn_subtitles and shot.dialogue.strip():
+        if word_captions:
+            word_overlays = render_word_caption_overlays(
+                shot.speaker_name,
+                shot.dialogue,
+                target_w,
+                target_h,
+                speech_duration,
+                work_dir,
+                prefix,
+                subtitle_style=subtitle_style,
+            )
+            for wi, (w_png, t0, t1) in enumerate(word_overlays):
+                temp_files.append(w_png)
+                w_idx = next_idx
+                next_idx += 1
+                cmd.extend(["-i", str(w_png)])
+                next_lbl = f"[v_w{wi}]"
+                v_steps.append(
+                    f"{cur_label}[{w_idx}:v]overlay=0:0:enable='between(t,{t0:.3f},{t1:.3f})'{next_lbl}"
+                )
+                cur_label = next_lbl
+        else:
+            sub_png = render_subtitle_overlay_png(
+                shot.speaker_name,
+                shot.dialogue,
+                target_w,
+                target_h,
+                work_dir / f"{prefix}_sub.png",
+                subtitle_style=subtitle_style,
+            )
+            temp_files.append(sub_png)
+            sub_idx = next_idx
+            next_idx += 1
+            cmd.extend(["-i", str(sub_png)])
+            v_steps.append(f"{cur_label}[{sub_idx}:v]overlay=0:0[v_sub]")
+            cur_label = "[v_sub]"
+
+    v_steps.append(f"{cur_label}format=yuv420p[vout]")
+    return ";".join(v_steps), next_idx, temp_files
+
+
+def _assemble_clips_with_xfade(
+    shot_clips: list[Path],
+    shots: list[Shot],
+    durations: list[float],
+    work_dir: Path,
+    out_mov: Path,
+    use_hw_accel: bool,
+    target_w: int,
+) -> list[float]:
+    """
+    Assemble shot clips with true overlapping video `xfade` + audio `acrossfade`
+    transitions when 2..24 shots include non-cut transitions.
+    Returns the exact overlap-adjusted start time (seconds) for each shot.
+    """
+    n = len(shot_clips)
+    has_transitions = n >= 2 and n <= 24 and any(s.transition != "cut" for s in shots[1:])
+
+    if not has_transitions:
+        concat_list = work_dir / "concat.txt"
+        concat_list.write_text(
+            "\n".join(f"file '{clip.resolve()}'" for clip in shot_clips),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                str(out_mov),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        starts: list[float] = []
+        cur = 0.0
+        for d in durations:
+            starts.append(cur)
+            cur += d
+        return starts
+
+    cmd = ["ffmpeg", "-y"]
+    for clip in shot_clips:
+        cmd.extend(["-i", str(clip)])
+
+    v_chain: list[str] = []
+    a_chain: list[str] = []
+    starts = [0.0]
+    running_dur = durations[0]
+    v_prev = "[0:v]"
+    a_prev = "[0:a]"
+
+    for i in range(1, n):
+        tr = shots[i].transition
+        if tr == "flash_white":
+            xf_name = "fadewhite"
+            raw_d = 0.28
+        elif tr == "dip_to_black":
+            xf_name = "fadeblack"
+            raw_d = 0.36
+        elif tr == "crossfade":
+            xf_name = "fade"
+            raw_d = 0.34
+        else:  # cut inside a mixed-transition timeline
+            xf_name = "fade"
+            raw_d = 0.04
+
+        max_safe = min(durations[i - 1], durations[i]) * 0.32
+        d = max(0.03, min(raw_d, max_safe))
+        offset = max(0.0, running_dur - d)
+        starts.append(offset)
+
+        v_out = "[vout]" if i == n - 1 else f"[vx{i}]"
+        a_out = "[aout]" if i == n - 1 else f"[ax{i}]"
+        v_chain.append(
+            f"{v_prev}[{i}:v]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}{v_out}"
+        )
+        a_chain.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_out}")
+
+        v_prev = v_out
+        a_prev = a_out
+        running_dur = offset + durations[i]
+
+    fc = ";".join(v_chain + a_chain)
+    base_cmd = [*cmd, "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
+    tail_args = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+    _run_ffmpeg_with_video_fallback(
+        base_cmd,
+        tail_args,
+        out_mov,
+        use_hw_accel=use_hw_accel,
+        target_w=target_w,
+    )
+    return starts
+
+
 def render_episode(
     episode: Episode,
     panels_dir: Path,
@@ -529,27 +1059,29 @@ def render_episode(
     """
     Full 2D Anime Episode Renderer:
     1. Synthesizes/loads cached lossless WAV voice audio per shot & computes exact timeline.
-    2. Renders styled 2D anime shot clips in parallel on Apple Silicon (up to 4 workers).
-    3. Concatenates shots (lossless PCM), mixes chosen mood/custom BGM (or voices-only),
-       and masters to YouTube-spec MP4 (two-pass -14 LUFS, Apple AAC 256k, H.264).
+    2. Renders styled 2D/2.5D anime shot clips in parallel with SHA-256 shot caching
+       and Apple Silicon VideoToolbox hardware acceleration.
+    3. Assembles timeline with true overlapping video xfade + audio acrossfade transitions,
+       mixes mood/custom BGM with sidechain ducking, and masters to YouTube -14 LUFS MP4.
     """
     if not episode.shots:
         raise ValueError("Cannot render an episode with zero panels.")
 
     work_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
+    SHOT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
     target_w, target_h = get_target_dimensions(episode)
     fps = episode.fps
     total_shots = len(episode.shots)
+    use_xfade = 2 <= total_shots <= 24 and any(s.transition != "cut" for s in episode.shots[1:])
 
     if progress_cb:
         progress_cb(5, "Synthesizing character dialogue voices...")
 
-    # Phase 1: Prepare voice tracks (cached lossless WAV), SFX, and exact shot timeline
+    # Phase 1: Prepare voice tracks (cached lossless WAV), SFX, and exact shot durations
     shot_jobs: list[dict] = []
-    timeline_entries: list[tuple[Shot, float, float]] = []
-    cursor_sec = 0.0
+    durations: list[float] = []
 
     for idx, shot in enumerate(episode.shots):
         if progress_cb:
@@ -581,7 +1113,6 @@ def render_episode(
             dialogue=shot.dialogue,
         )
 
-        # Emotion-aware pacing: tighter cuts on action/battle, warmer holds on emotional beats
         pause_sec = shot.pause_after_sec
         base_dur = shot.duration_sec
         tail_pad = 0.35
@@ -595,12 +1126,13 @@ def render_episode(
                 tail_pad = 0.45
 
         effective_duration = base_dur
+        speech_duration = base_dur * 0.85
         if voice_path and voice_path.exists():
             audio_dur = probe_audio_duration(voice_path)
+            speech_duration = max(0.5, audio_dur)
             effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
-        timeline_entries.append((shot, cursor_sec, cursor_sec + effective_duration))
-        cursor_sec += effective_duration
+        durations.append(effective_duration)
         shot_jobs.append(
             {
                 "idx": idx,
@@ -609,21 +1141,42 @@ def render_episode(
                 "voice_path": voice_path,
                 "sfx_path": sfx_path,
                 "effective_duration": effective_duration,
+                "speech_duration": speech_duration,
             }
         )
 
-    # Phase 2: Parallel 2D anime styling & FFmpeg shot rendering on Apple Silicon
-    def _render_single_shot(job: dict) -> tuple[int, Path]:
+    # Phase 2: Parallel 2D/2.5D shot rendering with SHA-256 clip caching & Apple HW accel
+    def _render_single_shot(job: dict) -> tuple[int, Path, bool]:
         idx: int = job["idx"]
         shot: Shot = job["shot"]
         scene_mood = job["scene_mood"]
         voice_path: Optional[Path] = job["voice_path"]
         sfx_path: Optional[Path] = job["sfx_path"]
         effective_duration: float = job["effective_duration"]
+        speech_duration: float = job["speech_duration"]
 
         panel_src = panels_dir / shot.image_filename
+        cache_key = _compute_shot_cache_key(
+            panel_src,
+            voice_path,
+            sfx_path,
+            shot,
+            episode,
+            target_w,
+            target_h,
+            effective_duration,
+            use_xfade,
+        )
+        cache_clip = SHOT_CACHE_DIR / f"{cache_key}.mov"
+        if cache_clip.exists() and cache_clip.stat().st_size > 2048:
+            if voice_path:
+                voice_path.unlink(missing_ok=True)
+            if sfx_path:
+                sfx_path.unlink(missing_ok=True)
+            return idx, cache_clip, True
+
         styled_frame = work_dir / f"styled_{idx:04d}.png"
-        prepare_styled_frame(
+        _, styled_bgr = prepare_styled_frame(
             panel_src,
             styled_frame,
             target_w,
@@ -632,33 +1185,7 @@ def render_episode(
             shot.vfx,
         )
 
-        frames = max(int(round(effective_duration * fps)), fps)
-        zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
-
-        vfilters = [zp]
-        if shot.transition == "dip_to_black":
-            fade_out_start = max(0.0, effective_duration - 0.35)
-            vfilters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
-        elif shot.transition == "flash_white" or shot.vfx == "impact_flash" or shot.camera_move == "punch_zoom_shake":
-            vfilters.append("fade=t=in:st=0:d=0.20:color=white")
-        elif shot.transition == "crossfade":
-            vfilters.append("fade=t=in:st=0:d=0.28")
-
-        sub_png: Optional[Path] = None
-        if episode.burn_subtitles and shot.dialogue.strip():
-            sub_png = render_subtitle_overlay_png(
-                shot.speaker_name,
-                shot.dialogue,
-                target_w,
-                target_h,
-                work_dir / f"sub_{idx:04d}.png",
-                subtitle_style=episode.subtitle_style,
-            )
-
-        vf_core = ",".join(vfilters)
-        # Use .mov + lossless pcm_s16le so per-shot clips have ZERO lossy audio re-encoding
         clip_path = work_dir / f"clip_{idx:04d}.mov"
-
         cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
         has_voice = bool(voice_path and voice_path.exists())
         if has_voice:
@@ -686,106 +1213,120 @@ def render_episode(
             else:
                 af_part = "[1:a]anull[aout]"
 
-        if sub_png and sub_png.exists():
-            sub_idx = next_idx
-            next_idx += 1
-            cmd.extend(["-i", str(sub_png)])
-            fc = f"[0:v]{vf_core}[base];[base][{sub_idx}:v]overlay=0:0,format=yuv420p[vout];{af_part}"
-        else:
-            fc = f"[0:v]{vf_core},format=yuv420p[vout];{af_part}"
-
-        cmd.extend(
-            [
-                "-filter_complex",
-                fc,
-                "-map",
-                "[vout]",
-                "-map",
-                "[aout]",
-                "-t",
-                f"{effective_duration:.3f}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "17",
-                "-c:a",
-                "pcm_s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                str(clip_path),
-            ]
+        vf_part, next_idx, temp_files = _build_shot_video_filtergraph(
+            shot=shot,
+            styled_frame=styled_frame,
+            styled_bgr=styled_bgr,
+            work_dir=work_dir,
+            prefix=f"shot_{idx:04d}",
+            target_w=target_w,
+            target_h=target_h,
+            fps=fps,
+            effective_duration=effective_duration,
+            speech_duration=speech_duration,
+            burn_subtitles=episode.burn_subtitles,
+            word_captions=episode.word_captions,
+            subtitle_style=episode.subtitle_style,
+            skip_transition_fades=use_xfade,
+            cmd=cmd,
+            next_idx=next_idx,
         )
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        # Immediately free temporary per-shot frames/audio so large manhwa renders stay low-disk
-        styled_frame.unlink(missing_ok=True)
-        if sub_png:
-            sub_png.unlink(missing_ok=True)
-        if voice_path:
-            voice_path.unlink(missing_ok=True)
-        if sfx_path:
-            sfx_path.unlink(missing_ok=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg shot render failed: {res.stderr[-500:]}")
-        return idx, clip_path
+        fc = f"{vf_part};{af_part}"
+        base_cmd = [
+            *cmd,
+            "-filter_complex",
+            fc,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-t",
+            f"{effective_duration:.3f}",
+        ]
+        tail_args = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+
+        try:
+            _run_ffmpeg_with_video_fallback(
+                base_cmd,
+                tail_args,
+                clip_path,
+                use_hw_accel=episode.use_hw_accel,
+                target_w=target_w,
+            )
+            # Atomically store rendered shot in persistent cache for instant future re-renders
+            tmp_cache = SHOT_CACHE_DIR / f".tmp_{cache_key}_{os.getpid()}.mov"
+            shutil.copy2(clip_path, tmp_cache)
+            tmp_cache.replace(cache_clip)
+        finally:
+            styled_frame.unlink(missing_ok=True)
+            for tf in temp_files:
+                tf.unlink(missing_ok=True)
+            if voice_path:
+                voice_path.unlink(missing_ok=True)
+            if sfx_path:
+                sfx_path.unlink(missing_ok=True)
+
+        return idx, clip_path, False
 
     max_workers = min(4, max(1, (os.cpu_count() or 4) // 2), total_shots)
     rendered_by_idx: dict[int, Path] = {}
     completed = 0
+    cache_hits = 0
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_render_single_shot, job) for job in shot_jobs]
         for fut in as_completed(futures):
-            idx, clip_path = fut.result()
+            idx, clip_path, was_cached = fut.result()
             rendered_by_idx[idx] = clip_path
             completed += 1
+            if was_cached:
+                cache_hits += 1
             if progress_cb:
                 pct = 25 + int((completed / max(total_shots, 1)) * 53)
-                progress_cb(pct, f"Rendered {completed}/{total_shots} shots ({max_workers}x parallel)...")
+                cache_note = f", {cache_hits} cached" if cache_hits else ""
+                progress_cb(
+                    pct,
+                    f"Rendered {completed}/{total_shots} shots ({max_workers}x parallel{cache_note})...",
+                )
 
     shot_clips = [rendered_by_idx[i] for i in range(total_shots)]
 
-    # 4. Subtitles (.SRT + .ASS)
+    # 3. Assemble timeline (true overlapping xfade + acrossfade, or lossless concat)
     if progress_cb:
-        progress_cb(80, "Generating synced YouTube captions...")
+        msg = (
+            "Blending overlapping crossfades & mastering broadcast audio..."
+            if use_xfade
+            else "Assembling episode timeline & mastering broadcast audio..."
+        )
+        progress_cb(82, msg)
+
+    raw_concat = work_dir / "raw_concat.mov"
+    adjusted_starts = _assemble_clips_with_xfade(
+        shot_clips=shot_clips,
+        shots=episode.shots,
+        durations=durations,
+        work_dir=work_dir,
+        out_mov=raw_concat,
+        use_hw_accel=episode.use_hw_accel,
+        target_w=target_w,
+    )
+
+    timeline_entries: list[tuple[Shot, float, float]] = [
+        (episode.shots[i], adjusted_starts[i], adjusted_starts[i] + durations[i])
+        for i in range(total_shots)
+    ]
+    total_timeline_sec = timeline_entries[-1][2] if timeline_entries else 0.0
+
+    # 4. Subtitles (.SRT + .ASS) aligned to exact overlap-adjusted timeline
+    if progress_cb:
+        progress_cb(87, "Generating synced YouTube captions...")
 
     ep_slug = f"episode_{episode.number:02d}_{episode.id[:6]}"
     srt_path = output_dir / f"{ep_slug}_subtitles.srt"
     ass_path = work_dir / f"{ep_slug}_subtitles.ass"
     build_subtitles(timeline_entries, srt_path, ass_path, target_w, target_h)
 
-    # 5. Concat all shots (lossless PCM audio preserved)
-    if progress_cb:
-        progress_cb(86, "Assembling episode timeline & mastering broadcast audio...")
-
-    concat_list = work_dir / "concat.txt"
-    concat_list.write_text(
-        "\n".join(f"file '{clip.resolve()}'" for clip in shot_clips),
-        encoding="utf-8",
-    )
-    raw_concat = work_dir / "raw_concat.mov"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
-            "-c",
-            "copy",
-            str(raw_concat),
-        ],
-        check=True,
-        capture_output=True,
-    )
-
-    # 6. Final YouTube master pass (chosen mood/custom BGM or voices-only + 2-pass -14 LUFS + Apple AAC 256k)
+    # 5. Final YouTube master pass (chosen mood/custom BGM or voices-only + 2-pass -14 LUFS + Apple AAC 256k)
     final_mp4 = output_dir / f"{ep_slug}_{episode.resolution}.mp4"
     bgm_vol = max(0.0, min(episode.bgm_volume, 0.8))
     bgm_path: Optional[Path] = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
@@ -797,7 +1338,7 @@ def render_episode(
             bgm_path = _generate_mood_bgm(
                 episode.bgm_mood,
                 episode.anime_style,
-                cursor_sec,
+                total_timeline_sec,
                 work_dir / "mood_bgm.wav",
             )
     elif bgm_vol <= 0.005:
@@ -816,7 +1357,6 @@ def render_episode(
         input_args = ["-i", str(raw_concat)]
         mix_prefix = "[0:a]anull"
 
-    # Pass 1: Measure exact integrated loudness & true peak so Pass 2 applies linear gain with zero pumping
     loudnorm_filter = "loudnorm=I=-14:TP=-1.5:LRA=11"
     pass1 = subprocess.run(
         [
@@ -925,8 +1465,8 @@ def render_shot_preview(
 ) -> Path:
     """
     Fast single-panel instant preview (~1-2s at 720p): renders the selected shot
-    with its exact anime style, camera move, VFX, voice, SFX, BGM mood, and
-    optional subtitle so the creator can audition timing before full render.
+    with its exact anime style, camera move, 2.5D parallax, ambient particles,
+    VFX, voice, SFX, BGM mood, and static/word-pop subtitles.
     """
     work_dir.mkdir(parents=True, exist_ok=True)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -971,11 +1511,14 @@ def render_shot_preview(
             tail_pad = 0.45
 
     effective_duration = base_dur
+    speech_duration = base_dur * 0.85
     if voice_path and voice_path.exists():
-        effective_duration = max(base_dur, probe_audio_duration(voice_path) + pause_sec + tail_pad)
+        audio_dur = probe_audio_duration(voice_path)
+        speech_duration = max(0.5, audio_dur)
+        effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
     styled_frame = work_dir / "preview_styled.png"
-    prepare_styled_frame(
+    _, styled_bgr = prepare_styled_frame(
         panels_dir / shot.image_filename,
         styled_frame,
         target_w,
@@ -983,28 +1526,6 @@ def render_shot_preview(
         episode.anime_style,
         shot.vfx,
     )
-
-    frames = max(int(round(effective_duration * fps)), fps)
-    zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
-    vfilters = [zp]
-    if shot.transition == "dip_to_black":
-        fade_out_start = max(0.0, effective_duration - 0.35)
-        vfilters.append(f"fade=t=in:st=0:d=0.3,fade=t=out:st={fade_out_start:.2f}:d=0.35")
-    elif shot.transition == "flash_white" or shot.vfx == "impact_flash" or shot.camera_move == "punch_zoom_shake":
-        vfilters.append("fade=t=in:st=0:d=0.20:color=white")
-    elif shot.transition == "crossfade":
-        vfilters.append("fade=t=in:st=0:d=0.28")
-
-    sub_png: Optional[Path] = None
-    if episode.burn_subtitles and shot.dialogue.strip():
-        sub_png = render_subtitle_overlay_png(
-            shot.speaker_name,
-            shot.dialogue,
-            target_w,
-            target_h,
-            work_dir / "preview_sub.png",
-            subtitle_style=episode.subtitle_style,
-        )
 
     bgm_vol = max(0.0, min(episode.bgm_volume, 0.8))
     bgm_path: Optional[Path] = (bgm_dir / episode.bgm_filename) if episode.bgm_filename else None
@@ -1054,48 +1575,51 @@ def render_shot_preview(
     else:
         af_steps.append(f"{audio_inputs[0]}anull[aout]")
 
-    vf_core = ",".join(vfilters)
-    if sub_png and sub_png.exists():
-        sub_idx = next_idx
-        next_idx += 1
-        cmd.extend(["-i", str(sub_png)])
-        vf_part = f"[0:v]{vf_core}[base];[base][{sub_idx}:v]overlay=0:0,format=yuv420p[vout]"
-    else:
-        vf_part = f"[0:v]{vf_core},format=yuv420p[vout]"
+    vf_part, next_idx, temp_files = _build_shot_video_filtergraph(
+        shot=shot,
+        styled_frame=styled_frame,
+        styled_bgr=styled_bgr,
+        work_dir=work_dir,
+        prefix="preview",
+        target_w=target_w,
+        target_h=target_h,
+        fps=fps,
+        effective_duration=effective_duration,
+        speech_duration=speech_duration,
+        burn_subtitles=episode.burn_subtitles,
+        word_captions=episode.word_captions,
+        subtitle_style=episode.subtitle_style,
+        skip_transition_fades=False,
+        cmd=cmd,
+        next_idx=next_idx,
+    )
 
     fc = f"{vf_part};{';'.join(af_steps)}"
-    cmd.extend(
-        [
-            "-filter_complex",
-            fc,
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-            "-t",
-            f"{effective_duration:.3f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "21",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            str(out_mp4),
-        ]
-    )
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"Single-panel preview failed: {res.stderr[-400:]}")
+    base_cmd = [
+        *cmd,
+        "-filter_complex",
+        fc,
+        "-map",
+        "[vout]",
+        "-map",
+        "[aout]",
+        "-t",
+        f"{effective_duration:.3f}",
+    ]
+    tail_args = ["-movflags", "+faststart", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    try:
+        _run_ffmpeg_with_video_fallback(
+            base_cmd,
+            tail_args,
+            out_mp4,
+            use_hw_accel=episode.use_hw_accel,
+            target_w=target_w,
+            fast_preview=True,
+        )
+    finally:
+        styled_frame.unlink(missing_ok=True)
+        for tf in temp_files:
+            tf.unlink(missing_ok=True)
     return out_mp4
 
 
@@ -1111,7 +1635,7 @@ def render_shorts_hook(
     """
     One-click YouTube Shorts (9:16 vertical 1080x1920) hook renderer:
     Picks up to max_panels high-impact panels from the episode, turns on bold
-    captions if requested, and masters a punchy vertical Shorts MP4.
+    word-by-word pop captions if requested, and masters a punchy vertical Shorts MP4.
     """
     if not episode.shots:
         raise ValueError("Add at least one panel before creating a Shorts hook.")
@@ -1123,6 +1647,7 @@ def render_shorts_hook(
             "aspect_ratio": "9:16",
             "resolution": "1080p",
             "burn_subtitles": burn_captions,
+            "word_captions": burn_captions,
             "shots": picked,
         }
     )

@@ -28,6 +28,8 @@ TransitionType = Literal["cut", "crossfade", "flash_white", "dip_to_black"]
 
 VfxOverlay = Literal["none", "speed_lines", "impact_flash", "vignette", "letterbox"]
 
+AmbientVfx = Literal["none", "embers", "rain", "sakura", "snow", "speed_pulse"]
+
 SfxCue = Literal[
     "auto",
     "none",
@@ -77,6 +79,8 @@ class Shot(BaseModel):
     camera_move: CameraMove = "push_in"
     transition: TransitionType = "cut"
     vfx: VfxOverlay = "none"
+    ambient_vfx: AmbientVfx = "none"
+    parallax_25d: bool = False
     sfx: SfxCue = "auto"
     speaker_name: str = ""
     voice_preset: VoicePresetId = "narrator"
@@ -94,12 +98,14 @@ class Episode(BaseModel):
     resolution: ResolutionPreset = "1080p"
     fps: Literal[24, 30] = 24
     burn_subtitles: bool = False
+    word_captions: bool = False
     subtitle_style: SubtitleStyle = "manga_ink"
     voice_engine: VoiceEngine = "local"
     bgm_mood: BgmMood = "auto"
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
     auto_emotion_pacing: bool = True
+    use_hw_accel: bool = True
     thumbnail_shot_id: Optional[str] = None
     shots: list[Shot] = Field(default_factory=list)
     last_render_video_url: Optional[str] = None

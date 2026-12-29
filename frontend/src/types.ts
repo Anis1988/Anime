@@ -21,6 +21,8 @@ export type TransitionType = "cut" | "crossfade" | "flash_white" | "dip_to_black
 
 export type VfxOverlay = "none" | "speed_lines" | "impact_flash" | "vignette" | "letterbox";
 
+export type AmbientVfx = "none" | "embers" | "rain" | "sakura" | "snow" | "speed_pulse";
+
 export type SfxCue =
   | "auto"
   | "none"
@@ -67,6 +69,8 @@ export interface Shot {
   camera_move: CameraMove;
   transition: TransitionType;
   vfx: VfxOverlay;
+  ambient_vfx?: AmbientVfx;
+  parallax_25d?: boolean;
   sfx?: SfxCue;
   speaker_name: string;
   voice_preset: VoicePresetId;
@@ -84,12 +88,14 @@ export interface Episode {
   resolution: ResolutionPreset;
   fps: 24 | 30;
   burn_subtitles: boolean;
+  word_captions?: boolean;
   subtitle_style?: SubtitleStyle;
   voice_engine?: VoiceEngine;
   bgm_mood?: BgmMood;
   bgm_filename: string | null;
   bgm_volume: number;
   auto_emotion_pacing?: boolean;
+  use_hw_accel?: boolean;
   thumbnail_shot_id?: string | null;
   shots: Shot[];
   last_render_video_url: string | null;

@@ -16,6 +16,7 @@ import { AnimeStage } from "./components/AnimeStage";
 import { PanelBin } from "./components/PanelBin";
 import { ShotInspector } from "./components/ShotInspector";
 import { SimpleCreator } from "./components/SimpleCreator";
+import { VisualTimeline } from "./components/VisualTimeline";
 import { VoiceBibleModal } from "./components/VoiceBibleModal";
 import { YouTubeModal } from "./components/YouTubeModal";
 import type {
@@ -293,6 +294,32 @@ export const App: React.FC = () => {
     const copy = [...activeEpisode.shots];
     [copy[index], copy[target]] = [copy[target], copy[index]];
     updateActiveEpisode({ shots: copy });
+  };
+
+  const handleReorderShots = (fromIndex: number, toIndex: number) => {
+    if (!activeEpisode || fromIndex === toIndex) return;
+    if (
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= activeEpisode.shots.length ||
+      toIndex >= activeEpisode.shots.length
+    ) {
+      return;
+    }
+    const copy = [...activeEpisode.shots];
+    const [moved] = copy.splice(fromIndex, 1);
+    copy.splice(toIndex, 0, moved);
+    updateActiveEpisode({ shots: copy });
+  };
+
+  const handleTrimShotDuration = (shotId: string, deltaSec: number) => {
+    if (!activeEpisode) return;
+    const nextShots = activeEpisode.shots.map((s) => {
+      if (s.id !== shotId) return s;
+      const nextDur = Math.max(1.0, Math.min(20.0, Number((s.duration_sec + deltaSec).toFixed(1))));
+      return { ...s, duration_sec: nextDur };
+    });
+    updateActiveEpisode({ shots: nextShots });
   };
 
   const handleDeleteShot = (shotId: string) => {
@@ -779,6 +806,17 @@ export const App: React.FC = () => {
           onRender={handleRender}
         />
       </main>
+
+      <VisualTimeline
+        shots={activeEpisode.shots}
+        selectedShotId={selectedShotId}
+        onSelectShot={(id) => {
+          setSelectedShotId(id);
+          setStageMode("live");
+        }}
+        onReorderShots={handleReorderShots}
+        onTrimShotDuration={handleTrimShotDuration}
+      />
 
       {showYouTubeModal && (
         <YouTubeModal
