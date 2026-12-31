@@ -95,8 +95,12 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
   useEffect(() => {
     if (isRendering) {
       if (startTimeRef.current === null) {
-        startTimeRef.current = Date.now();
-        setLiveElapsed(0);
+        const seedSec =
+          !generating && typeof renderStatus?.elapsed_sec === "number"
+            ? renderStatus.elapsed_sec
+            : 0;
+        startTimeRef.current = Date.now() - seedSec * 1000;
+        setLiveElapsed(seedSec);
       }
       const timer = window.setInterval(() => {
         if (startTimeRef.current !== null) {
@@ -107,7 +111,12 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
     } else {
       startTimeRef.current = null;
     }
-  }, [isRendering]);
+  }, [isRendering, generating, renderStatus?.elapsed_sec]);
+
+  const displayedLiveElapsed = Math.max(
+    liveElapsed,
+    typeof renderStatus?.elapsed_sec === "number" ? renderStatus.elapsed_sec : 0
+  );
 
   const readyVideoUrl =
     renderStatus?.status === "completed" && renderStatus.video_url
@@ -250,7 +259,7 @@ export const SimpleCreator: React.FC<SimpleCreatorProps> = ({
                     ? uploadProgressText || "Uploading, slicing & reading speech bubbles..."
                     : `${renderStatus?.stage || "Rendering high-quality video..."} (${renderStatus?.progress ?? 0}%)`}
                   <span className="ml-1 rounded bg-black/25 px-1.5 py-0.5 font-mono text-xs">
-                    {formatElapsed(liveElapsed)}
+                    {formatElapsed(displayedLiveElapsed)}
                   </span>
                 </>
               ) : (

@@ -157,8 +157,10 @@ export const api = {
     return res.blob();
   },
 
-  async startRender(episodeId: string): Promise<RenderStatus> {
-    return checkJson(await fetch(`/api/episodes/${episodeId}/render`, { method: "POST" }));
+  async startRender(episodeId: string, prepElapsedSec = 0): Promise<RenderStatus> {
+    const query =
+      prepElapsedSec > 0 ? `?prep_elapsed_sec=${encodeURIComponent(prepElapsedSec.toFixed(1))}` : "";
+    return checkJson(await fetch(`/api/episodes/${episodeId}/render${query}`, { method: "POST" }));
   },
 
   async quickGenerate(

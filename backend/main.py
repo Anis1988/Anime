@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -375,6 +376,7 @@ async def quick_generate_video(
     if not files:
         raise HTTPException(status_code=400, detail="Upload at least one picture.")
 
+    quick_started_at = time.time()
     project = _load_project()
     ep = _find_episode(project, episode_id) if episode_id else project.episodes[0]
     ep.shots = []
@@ -434,7 +436,8 @@ async def quick_generate_video(
             shot_idx += 1
 
     _save_project(project)
-    render_job = start_render(ep.id)
+    prep_elapsed = max(0.0, time.time() - quick_started_at)
+    render_job = start_render(ep.id, prep_elapsed_sec=prep_elapsed)
     return {"episode": ep, "render_job": render_job}
 
 
@@ -470,14 +473,17 @@ async def preview_voice(req: VoicePreviewRequest) -> FileResponse:
 
 
 @app.post("/api/episodes/{episode_id}/render", response_model=RenderStatus)
-def start_render(episode_id: str) -> RenderStatus:
+def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus:
     project = _load_project()
     ep = _find_episode(project, episode_id)
     if not ep.shots:
         raise HTTPException(status_code=400, detail="Add at least one manhwa panel first.")
 
     job_id = uuid.uuid4().hex[:12]
-    started_at = time.monotonic()
+    # Use wall-clock epoch time (time.time) so macOS sleep/App Nap never pauses the elapsed timer,
+    # and include any prior upload/slicing/OCR/casting prep_elapsed_sec from Simple Mode.
+    prep_offset = max(0.0, float(prep_elapsed_sec or 0.0))
+    started_at = time.time() - prep_offset
     RENDER_START_TIMES[job_id] = started_at
     status = RenderStatus(
         job_id=job_id,
@@ -485,7 +491,7 @@ def start_render(episode_id: str) -> RenderStatus:
         status="queued",
         progress=0,
         stage="Queued for high-quality 2D anime rendering...",
-        elapsed_sec=0.0,
+        elapsed_sec=round(prep_offset, 1),
     )
     RENDER_JOBS[job_id] = status
 
@@ -493,10 +499,22 @@ def start_render(episode_id: str) -> RenderStatus:
         job = RENDER_JOBS[job_id]
         job.status = "rendering"
 
+        # Keep macOS awake during active rendering so idle sleep cannot stall or skew renders
+        caffeinate_proc: subprocess.Popen[bytes] | None = None
+        if shutil.which("caffeinate"):
+            try:
+                caffeinate_proc = subprocess.Popen(
+                    ["caffeinate", "-i"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                caffeinate_proc = None
+
         def on_progress(pct: int, stage: str) -> None:
             job.progress = pct
             job.stage = stage
-            job.elapsed_sec = round(time.monotonic() - started_at, 1)
+            job.elapsed_sec = round(max(0.0, time.time() - started_at), 1)
 
         job_work = WORK_DIR / f"job_{job_id}"
         try:
@@ -515,7 +533,7 @@ def start_render(episode_id: str) -> RenderStatus:
             video_url = f"/media/renders/{outputs['video_path'].name}"
             srt_url = f"/media/renders/{outputs['srt_path'].name}"
             thumb_url = f"/media/renders/{thumb_path.name}"
-            total_elapsed = round(time.monotonic() - started_at, 1)
+            total_elapsed = round(max(0.0, time.time() - started_at), 1)
 
             # Persist render links & elapsed time onto the episode
             fresh_project = _load_project()
@@ -538,10 +556,15 @@ def start_render(episode_id: str) -> RenderStatus:
             job.thumbnail_url = thumb_url
         except Exception as exc:
             job.status = "failed"
-            job.elapsed_sec = round(time.monotonic() - started_at, 1)
+            job.elapsed_sec = round(max(0.0, time.time() - started_at), 1)
             job.error = str(exc)
             job.stage = "Render failed"
         finally:
+            if caffeinate_proc is not None:
+                try:
+                    caffeinate_proc.terminate()
+                except OSError:
+                    pass
             RENDER_START_TIMES.pop(job_id, None)
             shutil.rmtree(job_work, ignore_errors=True)
 
@@ -573,7 +596,7 @@ def get_render_status(job_id: str) -> RenderStatus:
     if not job:
         raise HTTPException(status_code=404, detail="Render job not found")
     if job.status in ("queued", "rendering") and job_id in RENDER_START_TIMES:
-        job.elapsed_sec = round(time.monotonic() - RENDER_START_TIMES[job_id], 1)
+        job.elapsed_sec = round(max(0.0, time.time() - RENDER_START_TIMES[job_id]), 1)
     return job
 
 
@@ -596,7 +619,7 @@ def preview_single_shot(episode_id: str, shot_id: str) -> dict[str, Any]:
     if not shot:
         raise HTTPException(status_code=404, detail="Shot not found")
 
-    started = time.monotonic()
+    started = time.time()
     preview_name = f"shot_{shot.id}_{uuid.uuid4().hex[:8]}.mp4"
     out_mp4 = PREVIEWS_DIR / preview_name
     job_work = WORK_DIR / f"preview_{uuid.uuid4().hex[:8]}"
@@ -607,7 +630,7 @@ def preview_single_shot(episode_id: str, shot_id: str) -> dict[str, Any]:
 
     return {
         "video_url": f"/media/previews/{preview_name}",
-        "elapsed_sec": round(time.monotonic() - started, 1),
+        "elapsed_sec": round(max(0.0, time.time() - started), 1),
     }
 
 
@@ -704,7 +727,7 @@ def render_episode_shorts(episode_id: str, req: ShortsRenderRequest) -> dict[str
     if not ep.shots:
         raise HTTPException(status_code=400, detail="Add at least one panel first.")
 
-    started = time.monotonic()
+    started = time.time()
     job_work = WORK_DIR / f"shorts_{uuid.uuid4().hex[:8]}"
     try:
         shorts_mp4 = render_shorts_hook(
@@ -727,7 +750,7 @@ def render_episode_shorts(episode_id: str, req: ShortsRenderRequest) -> dict[str
     return {
         "video_url": shorts_url,
         "download_url": f"/api/episodes/{ep.id}/download-shorts",
-        "elapsed_sec": round(time.monotonic() - started, 1),
+        "elapsed_sec": round(max(0.0, time.time() - started), 1),
         "episode": ep,
     }
 

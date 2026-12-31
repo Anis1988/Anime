@@ -516,6 +516,7 @@ function rewriteDialogueVoiceTags(
 
   const handleQuickGenerate = async (files: File[]) => {
     if (!project || !activeEpisode || files.length === 0) return;
+    const flowStartedMs = Date.now();
     setQuickGenerating(true);
     setUploadProgressText("Preparing high-quality episode...");
     setErrorBanner(null);
@@ -555,7 +556,8 @@ function rewriteDialogueVoiceTags(
       setSelectedShotId(latestEp.shots[0]?.id ?? null);
 
       setUploadProgressText("Starting high-quality video render...");
-      const job = await api.startRender(activeEpisode.id);
+      const prepElapsedSec = Math.max(0, (Date.now() - flowStartedMs) / 1000);
+      const job = await api.startRender(activeEpisode.id, prepElapsedSec);
       setRenderStatus(job);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Quick video generation failed");
