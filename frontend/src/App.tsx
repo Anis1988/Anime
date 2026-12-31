@@ -13,7 +13,6 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { AnimeStage } from "./components/AnimeStage";
-import { PanelBin } from "./components/PanelBin";
 import { ShotInspector } from "./components/ShotInspector";
 import { SimpleCreator } from "./components/SimpleCreator";
 import { VisualTimeline } from "./components/VisualTimeline";
@@ -182,34 +181,6 @@ function rewriteDialogueVoiceTags(
   return mapped.map((t) => `[${t.preset}] ${t.text}`).join("\n");
 }
 
-  const handleSaveVoiceBibleEntry = (characterName: string, preset: VoicePresetId) => {
-    if (!project) return;
-    const clean = characterName.trim();
-    if (!clean) return;
-    const cleanLower = clean.toLowerCase();
-    const nextBible: Record<string, VoicePresetId> = { ...(project.voice_bible ?? {}) };
-    for (const k of Object.keys(nextBible)) {
-      if (k.trim().toLowerCase() === cleanLower) delete nextBible[k];
-    }
-    nextBible[clean] = preset;
-
-    // Immediately enforce this bound character voice across ALL episodes (voice_preset + inline tags)
-    const nextEpisodes = project.episodes.map((ep) => ({
-      ...ep,
-      shots: ep.shots.map((s) => {
-        if (s.speaker_name.trim().toLowerCase() !== cleanLower) return s;
-        return {
-          ...s,
-          voice_preset: preset,
-          dialogue: rewriteDialogueVoiceTags(s.dialogue, preset),
-        };
-      }),
-    }));
-
-    setHasUnsavedEdits(true);
-    setStageMode("live");
-    void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
-  };
 
   const handleBindCharacterVoice = (
     shotId: string,
@@ -441,14 +412,6 @@ function rewriteDialogueVoiceTags(
     });
   };
 
-  const handleMoveShot = (index: number, direction: -1 | 1) => {
-    if (!activeEpisode) return;
-    const target = index + direction;
-    if (target < 0 || target >= activeEpisode.shots.length) return;
-    const copy = [...activeEpisode.shots];
-    [copy[index], copy[target]] = [copy[target], copy[index]];
-    updateActiveEpisode({ shots: copy });
-  };
 
   const handleReorderShots = (fromIndex: number, toIndex: number) => {
     if (!activeEpisode || fromIndex === toIndex) return;
@@ -909,22 +872,8 @@ function rewriteDialogueVoiceTags(
         </div>
       )}
 
-      {/* Clean 3-Pane Studio Workspace (Full Height, Zero Redundant Footer) */}
+      {/* Clean 2-Pane Studio Workspace + Bottom Timeline */}
       <main className="flex min-h-0 flex-1 overflow-hidden">
-        <PanelBin
-          shots={activeEpisode.shots}
-          selectedShotId={selectedShotId}
-          uploading={uploading}
-          onSelectShot={(id) => {
-            setSelectedShotId(id);
-            setStageMode("live");
-          }}
-          onUploadPanels={handleUploadPanels}
-          onMoveShot={handleMoveShot}
-          onDeleteShot={handleDeleteShot}
-          onDeleteAllShots={handleDeleteAllShots}
-        />
-
         <AnimeStage
           episode={activeEpisode}
           selectedShot={selectedShot}
@@ -946,12 +895,8 @@ function rewriteDialogueVoiceTags(
           shot={selectedShot}
           voices={voices}
           sfxOptions={sfxOptions}
-          voiceBible={project.voice_bible ?? {}}
-          hasUnsavedEdits={hasUnsavedEdits}
-          isRendering={isRendering}
           onChangeShot={handleUpdateShot}
           onUpdateEpisode={updateActiveEpisode}
-          onSaveVoiceBibleEntry={handleSaveVoiceBibleEntry}
           onBindCharacterVoice={handleBindCharacterVoice}
           onEpisodeReplaced={(updatedEp) => {
             replaceEpisodeInProject(updatedEp);
@@ -960,19 +905,22 @@ function rewriteDialogueVoiceTags(
               setSelectedShotId(updatedEp.shots[0].id);
             }
           }}
-          onRender={handleRender}
         />
       </main>
 
       <VisualTimeline
         shots={activeEpisode.shots}
         selectedShotId={selectedShotId}
+        uploading={uploading}
         onSelectShot={(id) => {
           setSelectedShotId(id);
           setStageMode("live");
         }}
+        onUploadPanels={handleUploadPanels}
         onReorderShots={handleReorderShots}
         onTrimShotDuration={handleTrimShotDuration}
+        onDeleteShot={handleDeleteShot}
+        onDeleteAllShots={handleDeleteAllShots}
       />
 
       {showYouTubeModal && (

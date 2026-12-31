@@ -4,12 +4,10 @@ import {
   Film,
   Loader2,
   Play,
-  RefreshCw,
   RotateCcw,
   SkipBack,
   SkipForward,
   Sparkles,
-  Volume2,
   X,
   Zap,
 } from "lucide-react";
@@ -50,7 +48,6 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
   onRender,
 }) => {
   const [replayKey, setReplayKey] = useState(0);
-  const [speaking, setSpeaking] = useState(false);
   const [previewingPanel, setPreviewingPanel] = useState(false);
   const [panelPreviewUrl, setPanelPreviewUrl] = useState<string | null>(null);
   const [panelPreviewSec, setPanelPreviewSec] = useState<number | null>(null);
@@ -110,26 +107,6 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
     }, 60);
   };
 
-  const handleSpeakShot = async () => {
-    if (!selectedShot || !selectedShot.dialogue.trim()) return;
-    setSpeaking(true);
-    try {
-      const blob = await api.previewVoice(
-        selectedShot.dialogue,
-        selectedShot.voice_preset,
-        episode.voice_engine ?? "local"
-      );
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.onended = () => URL.revokeObjectURL(url);
-      await audio.play();
-    } catch {
-      // ignore preview error
-    } finally {
-      setSpeaking(false);
-    }
-  };
-
   const isVertical = episode.aspect_ratio === "9:16";
   const cssFilter = STYLE_CSS_FILTERS[episode.anime_style];
 
@@ -184,14 +161,9 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
             )}
           </div>
         ) : hasUnsavedEdits ? (
-          <button
-            type="button"
-            onClick={onRender}
-            className="flex items-center gap-1.5 rounded-md bg-amber-500 px-3 py-1 text-xs font-semibold text-black hover:brightness-110"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Apply Edits to Video
-          </button>
+          <span className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-300">
+            Unsaved edits · click Update Video above
+          </span>
         ) : (
           <div className="flex items-center gap-2 font-mono text-[11px] text-studio-muted">
             {finalElapsedSec !== null && (
@@ -347,7 +319,7 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-studio-muted">
               <Film className="h-8 w-8 opacity-40" />
-              <p className="text-xs">Add panels on the left to start editing</p>
+              <p className="text-xs">Click + Add on the bottom timeline to load panels</p>
             </div>
           )}
         </div>
@@ -419,16 +391,6 @@ export const AnimeStage: React.FC<AnimeStageProps> = ({
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Motion
-            </button>
-            <button
-              type="button"
-              disabled={speaking || !selectedShot.dialogue.trim()}
-              onClick={handleSpeakShot}
-              className="flex items-center gap-1 rounded px-2 py-1 text-xs text-studio-cobalt hover:bg-studio-elevated disabled:opacity-40"
-              title="Hear this panel's voice live"
-            >
-              <Volume2 className="h-3.5 w-3.5" />
-              {speaking ? "Speaking..." : "Hear Voice"}
             </button>
           </>
         )}

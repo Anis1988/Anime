@@ -1,5 +1,15 @@
 import React, { useMemo, useState } from "react";
-import { BookMarked, Plus, RefreshCw, ScanText, Scissors, Users, Volume2, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Plus,
+  ScanText,
+  Scissors,
+  Sliders,
+  Users,
+  Volume2,
+  X,
+} from "lucide-react";
 import { api } from "../api";
 import type {
   AmbientVfx,
@@ -21,12 +31,8 @@ interface ShotInspectorProps {
   shot: Shot | null;
   voices: VoiceOption[];
   sfxOptions: SfxOption[];
-  voiceBible: Record<string, VoicePresetId>;
-  hasUnsavedEdits: boolean;
-  isRendering: boolean;
   onChangeShot: (updated: Shot) => void;
   onUpdateEpisode: (patch: Partial<Episode>) => void;
-  onSaveVoiceBibleEntry: (characterName: string, preset: VoicePresetId) => void;
   onBindCharacterVoice: (
     shotId: string,
     turnIdx: number,
@@ -36,7 +42,6 @@ interface ShotInspectorProps {
     syncAcrossManhwa: boolean
   ) => number;
   onEpisodeReplaced: (ep: Episode) => void;
-  onRender: () => void;
 }
 
 interface DialogueTurn {
@@ -146,15 +151,10 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   shot,
   voices,
   sfxOptions,
-  voiceBible,
-  hasUnsavedEdits,
-  isRendering,
   onChangeShot,
   onUpdateEpisode,
-  onSaveVoiceBibleEntry,
   onBindCharacterVoice,
   onEpisodeReplaced,
-  onRender,
 }) => {
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [readingOcr, setReadingOcr] = useState(false);
@@ -163,6 +163,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const [voiceModalTurnIdx, setVoiceModalTurnIdx] = useState<number | null>(null);
   const [syncAcrossEpisode, setSyncAcrossEpisode] = useState(true);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [showSceneAudio, setShowSceneAudio] = useState(false);
 
   const groupedVoices = useMemo(() => {
     const groups = new Map<string, VoiceOption[]>();
@@ -180,7 +181,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   if (!shot) {
     return (
       <aside className="flex h-full w-72 shrink-0 items-center justify-center border-l bg-studio-surface p-5 text-center text-xs text-studio-muted">
-        Click any panel on the left to edit its dialogue, character voices, and effects.
+        Select any panel on the timeline below to edit its voice, dialogue, and effects.
       </aside>
     );
   }
@@ -306,12 +307,6 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     }
   };
 
-  const inVoiceBible =
-    shot.speaker_name.trim().length > 0 &&
-    Object.keys(voiceBible).some(
-      (k) => k.trim().toLowerCase() === shot.speaker_name.trim().toLowerCase()
-    );
-
   return (
     <aside className="flex h-full w-72 shrink-0 flex-col border-l bg-studio-surface">
       <div className="flex-1 space-y-3.5 overflow-y-auto p-3">
@@ -353,33 +348,15 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             </div>
           </div>
 
-          {/* Character Name + Save to Series Voice Bible */}
-          <div className="mb-2 flex items-center gap-1">
+          {/* Character Name (auto-locks to Series Voice Bible when voice changes) */}
+          <div className="mb-2">
             <input
               type="text"
               placeholder="Character name (e.g. Jin, Hana)..."
               value={shot.speaker_name}
               onChange={(e) => update("speaker_name", e.target.value)}
-              className="min-w-0 flex-1 rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+              className="w-full rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
             />
-            <button
-              type="button"
-              disabled={!shot.speaker_name.trim()}
-              onClick={() => {
-                onSaveVoiceBibleEntry(shot.speaker_name.trim(), shot.voice_preset);
-                setSyncNotice(`Saved ${shot.speaker_name.trim()} to Voice Bible`);
-                window.setTimeout(() => setSyncNotice(null), 3000);
-              }}
-              title="Lock this character's voice in the Series Voice Bible for all future episodes"
-              className={`flex items-center gap-0.5 rounded border px-1.5 py-1 text-[10px] font-medium disabled:opacity-35 ${
-                inVoiceBible
-                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                  : "bg-studio-elevated text-studio-muted hover:text-studio-ink"
-              }`}
-            >
-              <BookMarked className="h-3 w-3" />
-              {inVoiceBible ? "Saved" : "Bible"}
-            </button>
           </div>
 
           <div className="mb-2 flex items-center justify-between text-[10px]">
@@ -483,267 +460,246 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           </div>
         </div>
 
-        {/* 2. Effects (1-Click Pills) + Ambient Particles + 2.5D Parallax */}
-        <div className="space-y-2.5 border-t pt-3">
-          <div>
-            <label className="mb-1.5 block text-[11px] font-semibold text-studio-ink">
-              Panel Effect
-            </label>
-            <div className="flex flex-wrap gap-1">
-              {VFX_OPTIONS.map((opt) => {
-                const active = shot.vfx === opt.value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => update("vfx", opt.value)}
-                    className={`rounded px-2 py-1 text-[11px] font-medium transition ${
-                      active
-                        ? "bg-studio-cobalt text-white"
-                        : "border bg-studio-canvas text-studio-muted hover:text-studio-ink"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-[11px] text-studio-muted">
-              Animated Particles
-            </label>
-            <select
-              value={shot.ambient_vfx ?? "none"}
-              onChange={(e) => update("ambient_vfx", e.target.value as AmbientVfx)}
-              className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
-            >
-              {AMBIENT_VFX_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <label
-            className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
-            title="Splits foreground character from background so they move at different camera speeds"
+        {/* 2. Collapsible Scene & Audio Drawer (Collapsed by default to keep UI simple) */}
+        <div className="border-t pt-2.5">
+          <button
+            type="button"
+            onClick={() => setShowSceneAudio((v) => !v)}
+            className="flex w-full items-center justify-between rounded-md bg-studio-canvas/70 px-2 py-1.5 text-[11px] font-semibold text-studio-ink hover:bg-studio-elevated"
           >
-            <span>2.5D Depth Parallax</span>
-            <input
-              type="checkbox"
-              checked={Boolean(shot.parallax_25d)}
-              onChange={(e) => update("parallax_25d", e.target.checked)}
-              className="accent-studio-cobalt"
-            />
-          </label>
-        </div>
-
-        {/* 3. Sound Effect (SFX) Layer */}
-        <div className="border-t pt-3">
-          <label className="mb-1 block text-[11px] font-semibold text-studio-ink">
-            Sound Effect (SFX)
-          </label>
-          <div className="flex items-center gap-1.5">
-            <select
-              value={currentSfx}
-              onChange={(e) => update("sfx", e.target.value as SfxCue)}
-              className="min-w-0 flex-1 rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
-            >
-              {activeSfxList.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={testingSfx || currentSfx === "none"}
-              onClick={playSfxSample}
-              title="Audition this anime sound effect"
-              className="rounded-md border bg-studio-elevated p-1.5 text-amber-400 hover:bg-studio-border disabled:opacity-35"
-            >
-              <Volume2 className={`h-3.5 w-3.5 ${testingSfx ? "animate-pulse" : ""}`} />
-            </button>
-          </div>
-        </div>
-
-        {/* 4. Camera, Transition & Performance */}
-        <div className="space-y-2 border-t pt-3">
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="mb-1 block text-[11px] text-studio-muted">Camera</label>
-              <select
-                value={shot.camera_move}
-                onChange={(e) => update("camera_move", e.target.value as CameraMove)}
-                className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
-              >
-                {CAMERA_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-studio-muted">Transition</label>
-              <select
-                value={shot.transition}
-                onChange={(e) => update("transition", e.target.value as TransitionType)}
-                className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
-              >
-                {TRANSITION_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <label className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted">
-            <span>Auto-Emotion Pacing</span>
-            <input
-              type="checkbox"
-              checked={episode.auto_emotion_pacing ?? true}
-              onChange={(e) => onUpdateEpisode({ auto_emotion_pacing: e.target.checked })}
-              className="accent-studio-cobalt"
-            />
-          </label>
-
-          <label
-            className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted"
-            title="Use Apple Silicon VideoToolbox hardware H.264 encoder for faster renders"
-          >
-            <span>Apple HW Acceleration</span>
-            <input
-              type="checkbox"
-              checked={episode.use_hw_accel ?? true}
-              onChange={(e) => onUpdateEpisode({ use_hw_accel: e.target.checked })}
-              className="accent-studio-cobalt"
-            />
-          </label>
-        </div>
-
-        {/* 5. Subtitles / Captions (OFF by default) */}
-        <div className="border-t pt-3">
-          <div className="mb-1.5 flex items-center justify-between">
-            <label className="text-[11px] font-semibold text-studio-ink">Captions</label>
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-studio-muted">
-              <input
-                type="checkbox"
-                checked={episode.burn_subtitles}
-                onChange={(e) => onUpdateEpisode({ burn_subtitles: e.target.checked })}
-                className="accent-studio-vermilion"
-              />
-              {episode.burn_subtitles ? "On" : "Off"}
-            </label>
-          </div>
-          {episode.burn_subtitles && (
-            <div className="space-y-2">
-              <select
-                value={episode.subtitle_style ?? "manga_ink"}
-                onChange={(e) =>
-                  onUpdateEpisode({ subtitle_style: e.target.value as SubtitleStyle })
-                }
-                className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
-              >
-                <option value="manga_ink">Manga Style (No BG)</option>
-                <option value="anime_clean">Anime Clean (No BG)</option>
-                <option value="retro_gold">Retro Gold (No BG)</option>
-              </select>
-
-              <label
-                className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
-                title="Highlights each spoken word in bold gold in 3-word karaoke chunks"
-              >
-                <span>Word-by-Word Pop Captions</span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(episode.word_captions)}
-                  onChange={(e) => onUpdateEpisode({ word_captions: e.target.checked })}
-                  className="accent-studio-vermilion"
-                />
-              </label>
-            </div>
-          )}
-        </div>
-
-        {/* 6. Background Music Mood & Volume */}
-        <div className="border-t pt-3">
-          <div className="mb-1.5 flex items-center justify-between">
-            <label className="text-[11px] font-semibold text-studio-ink">Background Music</label>
-            {episode.bgm_filename && (
-              <button
-                type="button"
-                onClick={() => onUpdateEpisode({ bgm_filename: null })}
-                className="text-[10px] text-red-400 hover:underline"
-                title="Remove custom uploaded BGM and use built-in mood music"
-              >
-                Clear custom
-              </button>
+            <span className="flex items-center gap-1.5">
+              <Sliders className="h-3.5 w-3.5 text-studio-cobalt" />
+              Scene &amp; Audio
+            </span>
+            {showSceneAudio ? (
+              <ChevronDown className="h-3.5 w-3.5 text-studio-muted" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-studio-muted" />
             )}
-          </div>
+          </button>
 
-          {episode.bgm_filename ? (
-            <div className="mb-2 truncate rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-muted">
-              Custom: <span className="text-studio-ink">{episode.bgm_filename}</span>
-            </div>
-          ) : (
-            <select
-              value={episode.bgm_mood ?? "auto"}
-              onChange={(e) => onUpdateEpisode({ bgm_mood: e.target.value as BgmMood })}
-              className="mb-2 w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
-            >
-              <option value="auto">Auto (Match Anime Style)</option>
-              <option value="shonen_action">Shonen Action Pulse</option>
-              <option value="dark_fantasy">Dark Fantasy Strings</option>
-              <option value="emotional_piano">Emotional Piano</option>
-              <option value="none">Off (Voices &amp; SFX Only)</option>
-            </select>
-          )}
-
-          {(episode.bgm_filename || (episode.bgm_mood ?? "auto") !== "none") && (
-            <div>
-              <div className="mb-0.5 flex items-center justify-between text-[10px] text-studio-muted">
-                <span>Music Volume</span>
-                <span>{Math.round((episode.bgm_volume ?? 0.18) * 100)}%</span>
+          {showSceneAudio && (
+            <div className="mt-3 space-y-3">
+              {/* Camera & Transition */}
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-studio-muted">Camera</label>
+                  <select
+                    value={shot.camera_move}
+                    onChange={(e) => update("camera_move", e.target.value as CameraMove)}
+                    className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+                  >
+                    {CAMERA_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-studio-muted">Transition</label>
+                  <select
+                    value={shot.transition}
+                    onChange={(e) => update("transition", e.target.value as TransitionType)}
+                    className="w-full rounded-md border bg-studio-canvas px-1.5 py-1.5 text-[11px] text-studio-ink"
+                  >
+                    {TRANSITION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <input
-                type="range"
-                min={0}
-                max={0.6}
-                step={0.02}
-                value={episode.bgm_volume ?? 0.18}
-                onChange={(e) => onUpdateEpisode({ bgm_volume: Number(e.target.value) })}
-                className="w-full accent-studio-cobalt"
-              />
+
+              {/* Panel Effect + Animated Particles + 2.5D Parallax */}
+              <div className="space-y-2.5 border-t pt-2.5">
+                <div>
+                  <label className="mb-1.5 block text-[11px] font-semibold text-studio-ink">
+                    Panel Effect
+                  </label>
+                  <div className="flex flex-wrap gap-1">
+                    {VFX_OPTIONS.map((opt) => {
+                      const active = shot.vfx === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => update("vfx", opt.value)}
+                          className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                            active
+                              ? "bg-studio-cobalt text-white"
+                              : "border bg-studio-canvas text-studio-muted hover:text-studio-ink"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-studio-muted">
+                    Animated Particles
+                  </label>
+                  <select
+                    value={shot.ambient_vfx ?? "none"}
+                    onChange={(e) => update("ambient_vfx", e.target.value as AmbientVfx)}
+                    className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
+                  >
+                    {AMBIENT_VFX_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label
+                  className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+                  title="Splits foreground character from background so they move at different camera speeds"
+                >
+                  <span>2.5D Depth Parallax</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(shot.parallax_25d)}
+                    onChange={(e) => update("parallax_25d", e.target.checked)}
+                    className="accent-studio-cobalt"
+                  />
+                </label>
+              </div>
+
+              {/* Sound Effect (SFX) Layer */}
+              <div className="border-t pt-2.5">
+                <label className="mb-1 block text-[11px] font-semibold text-studio-ink">
+                  Sound Effect (SFX)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={currentSfx}
+                    onChange={(e) => update("sfx", e.target.value as SfxCue)}
+                    className="min-w-0 flex-1 rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
+                  >
+                    {activeSfxList.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={testingSfx || currentSfx === "none"}
+                    onClick={playSfxSample}
+                    title="Audition this anime sound effect"
+                    className="rounded-md border bg-studio-elevated p-1.5 text-amber-400 hover:bg-studio-border disabled:opacity-35"
+                  >
+                    <Volume2 className={`h-3.5 w-3.5 ${testingSfx ? "animate-pulse" : ""}`} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Subtitles / Captions */}
+              <div className="border-t pt-2.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-[11px] font-semibold text-studio-ink">Captions</label>
+                  <label className="flex cursor-pointer items-center gap-1 text-[11px] text-studio-muted">
+                    <input
+                      type="checkbox"
+                      checked={episode.burn_subtitles}
+                      onChange={(e) => onUpdateEpisode({ burn_subtitles: e.target.checked })}
+                      className="accent-studio-vermilion"
+                    />
+                    {episode.burn_subtitles ? "On" : "Off"}
+                  </label>
+                </div>
+                {episode.burn_subtitles && (
+                  <div className="space-y-2">
+                    <select
+                      value={episode.subtitle_style ?? "manga_ink"}
+                      onChange={(e) =>
+                        onUpdateEpisode({ subtitle_style: e.target.value as SubtitleStyle })
+                      }
+                      className="w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+                    >
+                      <option value="manga_ink">Manga Style (No BG)</option>
+                      <option value="anime_clean">Anime Clean (No BG)</option>
+                      <option value="retro_gold">Retro Gold (No BG)</option>
+                    </select>
+
+                    <label
+                      className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+                      title="Highlights each spoken word in bold gold in 3-word karaoke chunks"
+                    >
+                      <span>Word-by-Word Pop Captions</span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(episode.word_captions)}
+                        onChange={(e) => onUpdateEpisode({ word_captions: e.target.checked })}
+                        className="accent-studio-vermilion"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Background Music Mood & Volume */}
+              <div className="border-t pt-2.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <label className="text-[11px] font-semibold text-studio-ink">
+                    Background Music
+                  </label>
+                  {episode.bgm_filename && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateEpisode({ bgm_filename: null })}
+                      className="text-[10px] text-red-400 hover:underline"
+                      title="Remove custom uploaded BGM and use built-in mood music"
+                    >
+                      Clear custom
+                    </button>
+                  )}
+                </div>
+
+                {episode.bgm_filename ? (
+                  <div className="mb-2 truncate rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-muted">
+                    Custom: <span className="text-studio-ink">{episode.bgm_filename}</span>
+                  </div>
+                ) : (
+                  <select
+                    value={episode.bgm_mood ?? "auto"}
+                    onChange={(e) => onUpdateEpisode({ bgm_mood: e.target.value as BgmMood })}
+                    className="mb-2 w-full rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
+                  >
+                    <option value="auto">Auto (Match Anime Style)</option>
+                    <option value="shonen_action">Shonen Action Pulse</option>
+                    <option value="dark_fantasy">Dark Fantasy Strings</option>
+                    <option value="emotional_piano">Emotional Piano</option>
+                    <option value="none">Off (Voices &amp; SFX Only)</option>
+                  </select>
+                )}
+
+                {(episode.bgm_filename || (episode.bgm_mood ?? "auto") !== "none") && (
+                  <div>
+                    <div className="mb-0.5 flex items-center justify-between text-[10px] text-studio-muted">
+                      <span>Music Volume</span>
+                      <span>{Math.round((episode.bgm_volume ?? 0.18) * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.6}
+                      step={0.02}
+                      value={episode.bgm_volume ?? 0.18}
+                      onChange={(e) => onUpdateEpisode({ bgm_volume: Number(e.target.value) })}
+                      className="w-full accent-studio-cobalt"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
-      </div>
-
-      {/* Sticky Apply & Update Video Button */}
-      <div className="border-t p-3">
-        <button
-          type="button"
-          disabled={isRendering || episode.shots.length === 0}
-          onClick={onRender}
-          className={`flex w-full items-center justify-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition disabled:opacity-40 ${
-            hasUnsavedEdits
-              ? "bg-amber-500 text-black hover:brightness-110"
-              : "bg-studio-cobalt text-white hover:brightness-110"
-          }`}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isRendering ? "animate-spin" : ""}`} />
-          {isRendering
-            ? "Updating Video..."
-            : hasUnsavedEdits
-              ? "Apply Edits to Video"
-              : "Re-Render Video"}
-        </button>
       </div>
 
       {/* Full Categorized Voice Library Audition Modal */}

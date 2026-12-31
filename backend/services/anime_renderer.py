@@ -43,7 +43,7 @@ _AAC_ENCODER_CACHE: Optional[str] = None
 _HW_VIDEO_ENCODER_CACHE: Optional[bool] = None
 
 SHOT_CACHE_DIR = Path(__file__).resolve().parent.parent / "storage" / "shot_cache"
-SHOT_CACHE_VERSION = "v2"
+SHOT_CACHE_VERSION = "v3"
 
 
 def _ffmpeg_encoders_output() -> str:
@@ -93,12 +93,13 @@ def _video_encode_args(
         else ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
     )
     if use_hw_accel and _has_videotoolbox():
-        bitrate = "20M" if target_w >= 3000 else ("5M" if fast_preview else "9M")
+        # Quality-targeted VBR prevents dark-scene banding and encodes faster on Apple Silicon
+        qv = "68" if target_w >= 3000 else ("58" if fast_preview else "64")
         hw_args = [
             "-c:v",
             "h264_videotoolbox",
-            "-b:v",
-            bitrate,
+            "-q:v",
+            qv,
             "-allow_sw",
             "1",
             "-pix_fmt",
@@ -168,32 +169,29 @@ def apply_2d_anime_style(img: np.ndarray, style: AnimeStyle) -> np.ndarray:
         hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.06, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         out = cv2.convertScaleAbs(out, alpha=1.08, beta=4)
-        return out
-
-    if style == "dark_seinen":
+    elif style == "dark_seinen":
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 0.78, 0, 255)
         hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 0.90, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         out[:, :, 0] = np.clip(out[:, :, 0].astype(np.int16) + 12, 0, 255).astype(np.uint8)
         out = cv2.convertScaleAbs(out, alpha=1.18, beta=-10)
-        return out
-
-    if style == "ghibli_warm":
+    elif style == "ghibli_warm":
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.12, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         out[:, :, 2] = np.clip(out[:, :, 2].astype(np.int16) + 14, 0, 255).astype(np.uint8)
         out[:, :, 1] = np.clip(out[:, :, 1].astype(np.int16) + 6, 0, 255).astype(np.uint8)
-        return out
-
-    if style == "cyberpunk_neon":
+    elif style == "cyberpunk_neon":
         hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.38, 0, 255)
         out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         out[:, :, 0] = np.clip(out[:, :, 0].astype(np.int16) + 18, 0, 255).astype(np.uint8)
         out[:, :, 2] = np.clip(out[:, :, 2].astype(np.int16) + 10, 0, 255).astype(np.uint8)
         out = cv2.convertScaleAbs(out, alpha=1.14, beta=-6)
-        return out
+    else:
+        out = blended
 
-    return blended
+    # Subtle unsharp mask recovers razor-sharp ink lines & speech-bubble text at 4K
+    soft = cv2.GaussianBlur(out, (0, 0), 1.2)
+    return cv2.addWeighted(out, 1.22, soft, -0.22, 0)
 
 
 def apply_vfx_overlay(canvas: np.ndarray, vfx: VfxOverlay) -> np.ndarray:
@@ -946,6 +944,78 @@ def _build_shot_video_filtergraph(
     return ";".join(v_steps), next_idx, temp_files
 
 
+def _xfade_chunk(
+    clips: list[Path],
+    transitions: list[str],
+    durations: list[float],
+    out_mov: Path,
+    use_hw_accel: bool,
+    target_w: int,
+) -> tuple[list[float], float]:
+    """
+    Blend a single chunk (2..15 clips) with overlapping video xfade + audio acrossfade.
+    Returns `(local_starts, total_chunk_duration)`.
+    """
+    n = len(clips)
+    if n == 1:
+        shutil.copy2(clips[0], out_mov)
+        return [0.0], durations[0]
+
+    cmd = ["ffmpeg", "-y"]
+    for clip in clips:
+        cmd.extend(["-i", str(clip)])
+
+    v_chain: list[str] = []
+    a_chain: list[str] = []
+    starts = [0.0]
+    running_dur = durations[0]
+    v_prev = "[0:v]"
+    a_prev = "[0:a]"
+
+    for i in range(1, n):
+        tr = transitions[i]
+        if tr == "flash_white":
+            xf_name = "fadewhite"
+            raw_d = 0.28
+        elif tr == "dip_to_black":
+            xf_name = "fadeblack"
+            raw_d = 0.36
+        elif tr == "crossfade":
+            xf_name = "fade"
+            raw_d = 0.34
+        else:
+            xf_name = "fade"
+            raw_d = 0.04
+
+        max_safe = min(durations[i - 1], durations[i]) * 0.32
+        d = max(0.03, min(raw_d, max_safe))
+        offset = max(0.0, running_dur - d)
+        starts.append(offset)
+
+        v_out = "[vout]" if i == n - 1 else f"[vx{i}]"
+        a_out = "[aout]" if i == n - 1 else f"[ax{i}]"
+        v_chain.append(
+            f"{v_prev}[{i}:v]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}{v_out}"
+        )
+        a_chain.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_out}")
+
+        v_prev = v_out
+        a_prev = a_out
+        running_dur = offset + durations[i]
+
+    fc = ";".join(v_chain + a_chain)
+    base_cmd = [*cmd, "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
+    tail_args = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+    _run_ffmpeg_with_video_fallback(
+        base_cmd,
+        tail_args,
+        out_mov,
+        use_hw_accel=use_hw_accel,
+        target_w=target_w,
+    )
+    return starts, running_dur
+
+
 def _assemble_clips_with_xfade(
     shot_clips: list[Path],
     shots: list[Shot],
@@ -957,11 +1027,12 @@ def _assemble_clips_with_xfade(
 ) -> list[float]:
     """
     Assemble shot clips with true overlapping video `xfade` + audio `acrossfade`
-    transitions when 2..24 shots include non-cut transitions.
+    for ANY episode length (chunked in groups of 12 when >15 shots so 30-100+
+    panel episodes keep smooth overlapping transitions without FFmpeg graph limits).
     Returns the exact overlap-adjusted start time (seconds) for each shot.
     """
     n = len(shot_clips)
-    has_transitions = n >= 2 and n <= 24 and any(s.transition != "cut" for s in shots[1:])
+    has_transitions = n >= 2 and any(s.transition != "cut" for s in shots[1:])
 
     if not has_transitions:
         concat_list = work_dir / "concat.txt"
@@ -993,59 +1064,83 @@ def _assemble_clips_with_xfade(
             cur += d
         return starts
 
-    cmd = ["ffmpeg", "-y"]
-    for clip in shot_clips:
-        cmd.extend(["-i", str(clip)])
-
-    v_chain: list[str] = []
-    a_chain: list[str] = []
-    starts = [0.0]
-    running_dur = durations[0]
-    v_prev = "[0:v]"
-    a_prev = "[0:a]"
-
-    for i in range(1, n):
-        tr = shots[i].transition
-        if tr == "flash_white":
-            xf_name = "fadewhite"
-            raw_d = 0.28
-        elif tr == "dip_to_black":
-            xf_name = "fadeblack"
-            raw_d = 0.36
-        elif tr == "crossfade":
-            xf_name = "fade"
-            raw_d = 0.34
-        else:  # cut inside a mixed-transition timeline
-            xf_name = "fade"
-            raw_d = 0.04
-
-        max_safe = min(durations[i - 1], durations[i]) * 0.32
-        d = max(0.03, min(raw_d, max_safe))
-        offset = max(0.0, running_dur - d)
-        starts.append(offset)
-
-        v_out = "[vout]" if i == n - 1 else f"[vx{i}]"
-        a_out = "[aout]" if i == n - 1 else f"[ax{i}]"
-        v_chain.append(
-            f"{v_prev}[{i}:v]xfade=transition={xf_name}:duration={d:.3f}:offset={offset:.3f}{v_out}"
+    transitions = [s.transition for s in shots]
+    if n <= 15:
+        starts, _ = _xfade_chunk(
+            shot_clips, transitions, durations, out_mov, use_hw_accel, target_w
         )
-        a_chain.append(f"{a_prev}[{i}:a]acrossfade=d={d:.3f}:c1=tri:c2=tri{a_out}")
+        return starts
 
-        v_prev = v_out
-        a_prev = a_out
-        running_dur = offset + durations[i]
+    # Hierarchical chunked xfade for long episodes (16..200+ shots)
+    chunk_size = 12
+    chunk_clips: list[Path] = []
+    chunk_durs: list[float] = []
+    chunk_boundary_transitions: list[str] = []
+    chunk_local_starts: list[list[float]] = []
 
-    fc = ";".join(v_chain + a_chain)
-    base_cmd = [*cmd, "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"]
-    tail_args = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
-    _run_ffmpeg_with_video_fallback(
-        base_cmd,
-        tail_args,
-        out_mov,
-        use_hw_accel=use_hw_accel,
-        target_w=target_w,
-    )
-    return starts
+    for c_idx, start_i in enumerate(range(0, n, chunk_size)):
+        end_i = min(n, start_i + chunk_size)
+        c_out = work_dir / f"xfade_chunk_{c_idx:03d}.mov"
+        c_starts, c_dur = _xfade_chunk(
+            shot_clips[start_i:end_i],
+            transitions[start_i:end_i],
+            durations[start_i:end_i],
+            c_out,
+            use_hw_accel,
+            target_w,
+        )
+        chunk_clips.append(c_out)
+        chunk_durs.append(c_dur)
+        chunk_boundary_transitions.append(transitions[start_i])
+        chunk_local_starts.append(c_starts)
+
+    try:
+        if len(chunk_clips) <= 15:
+            chunk_offsets, _ = _xfade_chunk(
+                chunk_clips,
+                chunk_boundary_transitions,
+                chunk_durs,
+                out_mov,
+                use_hw_accel,
+                target_w,
+            )
+        else:
+            concat_list = work_dir / "chunk_concat.txt"
+            concat_list.write_text(
+                "\n".join(f"file '{clip.resolve()}'" for clip in chunk_clips),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-c",
+                    "copy",
+                    str(out_mov),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            chunk_offsets = []
+            cur = 0.0
+            for cd in chunk_durs:
+                chunk_offsets.append(cur)
+                cur += cd
+    finally:
+        for c_out in chunk_clips:
+            c_out.unlink(missing_ok=True)
+
+    all_starts: list[float] = []
+    for c_offset, local_starts in zip(chunk_offsets, chunk_local_starts):
+        for ls in local_starts:
+            all_starts.append(c_offset + ls)
+    return all_starts
 
 
 def render_episode(
@@ -1058,7 +1153,7 @@ def render_episode(
 ) -> dict[str, Path]:
     """
     Full 2D Anime Episode Renderer:
-    1. Synthesizes/loads cached lossless WAV voice audio per shot & computes exact timeline.
+    1. Synthesizes/loads cached lossless WAV voice audio per shot (parallel for cloud TTS).
     2. Renders styled 2D/2.5D anime shot clips in parallel with SHA-256 shot caching
        and Apple Silicon VideoToolbox hardware acceleration.
     3. Assembles timeline with true overlapping video xfade + audio acrossfade transitions,
@@ -1074,20 +1169,15 @@ def render_episode(
     target_w, target_h = get_target_dimensions(episode)
     fps = episode.fps
     total_shots = len(episode.shots)
-    use_xfade = 2 <= total_shots <= 24 and any(s.transition != "cut" for s in episode.shots[1:])
+    use_xfade = total_shots >= 2 and any(s.transition != "cut" for s in episode.shots[1:])
 
     if progress_cb:
         progress_cb(5, "Synthesizing character dialogue voices...")
 
     # Phase 1: Prepare voice tracks (cached lossless WAV), SFX, and exact shot durations
-    shot_jobs: list[dict] = []
-    durations: list[float] = []
-
-    for idx, shot in enumerate(episode.shots):
-        if progress_cb:
-            pct = 5 + int((idx / max(total_shots, 1)) * 20)
-            progress_cb(pct, f"Preparing voice {idx + 1}/{total_shots}...")
-
+    # Run 3x parallel for cloud TTS engines (Gemini/ElevenLabs); keep local Qwen3 sequential
+    def _prepare_shot_audio(idx_shot: tuple[int, Shot]) -> dict:
+        idx, shot = idx_shot
         scene_mood = detect_scene_mood(
             shot.dialogue,
             shot.voice_preset,
@@ -1132,18 +1222,38 @@ def render_episode(
             speech_duration = max(0.5, audio_dur)
             effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
-        durations.append(effective_duration)
-        shot_jobs.append(
-            {
-                "idx": idx,
-                "shot": shot,
-                "scene_mood": scene_mood,
-                "voice_path": voice_path,
-                "sfx_path": sfx_path,
-                "effective_duration": effective_duration,
-                "speech_duration": speech_duration,
-            }
-        )
+        return {
+            "idx": idx,
+            "shot": shot,
+            "scene_mood": scene_mood,
+            "voice_path": voice_path,
+            "sfx_path": sfx_path,
+            "effective_duration": effective_duration,
+            "speech_duration": speech_duration,
+        }
+
+    tts_workers = 3 if episode.voice_engine in ("gemini", "elevenlabs") else 1
+    prepared_by_idx: dict[int, dict] = {}
+    if tts_workers > 1 and total_shots > 1:
+        done_voices = 0
+        with ThreadPoolExecutor(max_workers=tts_workers) as vpool:
+            vfuts = [vpool.submit(_prepare_shot_audio, (i, s)) for i, s in enumerate(episode.shots)]
+            for fut in as_completed(vfuts):
+                res_job = fut.result()
+                prepared_by_idx[res_job["idx"]] = res_job
+                done_voices += 1
+                if progress_cb:
+                    pct = 5 + int((done_voices / max(total_shots, 1)) * 20)
+                    progress_cb(pct, f"Prepared voice {done_voices}/{total_shots} ({tts_workers}x parallel)...")
+    else:
+        for idx, shot in enumerate(episode.shots):
+            if progress_cb:
+                pct = 5 + int((idx / max(total_shots, 1)) * 20)
+                progress_cb(pct, f"Preparing voice {idx + 1}/{total_shots}...")
+            prepared_by_idx[idx] = _prepare_shot_audio((idx, shot))
+
+    shot_jobs: list[dict] = [prepared_by_idx[i] for i in range(total_shots)]
+    durations: list[float] = [j["effective_duration"] for j in shot_jobs]
 
     # Phase 2: Parallel 2D/2.5D shot rendering with SHA-256 clip caching & Apple HW accel
     def _render_single_shot(job: dict) -> tuple[int, Path, bool]:
