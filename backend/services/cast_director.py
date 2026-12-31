@@ -12,8 +12,14 @@ from typing import Optional
 
 from PIL import Image
 
-from models import VoicePresetId
-from services.voice_engine import VOICE_MAP, _read_env_value, infer_character_voice
+from models import Shot, VoicePresetId
+from services.voice_engine import (
+    VOICE_MAP,
+    _read_env_value,
+    infer_character_voice,
+    parse_dialogue_turns,
+    strip_voice_tags_for_display,
+)
 
 VALID_PRESETS: set[str] = set(VOICE_MAP.keys())
 
@@ -23,10 +29,16 @@ Look carefully at EVERY speech bubble in the image, trace each bubble's tail to 
 
 Rules:
 1. IGNORE non-spoken banners (like "CHAPTER 1 — SCENE 1") and rectangular narrator/caption boxes. Read ONLY character speech bubbles in natural reading order (top-to-bottom, left-to-right).
-2. For each spoken bubble, pick the EXACT best voice_preset from this list:
+2. CRITICAL SAME-CHARACTER RULE: If 2 or more speech bubbles point to the SAME character (or are chained/connected bubbles belonging to the same speaker, or only 1 character is visibly speaking in the panel), they MUST use the EXACT SAME `speaker_name` and the EXACT SAME `voice_preset`. NEVER assign two different voices to the same person!
+3. CONSISTENCY RULE: If a Series Character Voice Bible or Known Cast list is provided below, ALWAYS reuse the exact `speaker_name` and `voice_preset` for any matching character so they keep the exact same voice across the entire manhwa.
+4. For each spoken bubble, pick the EXACT best voice_preset from this list:
    - "female" (adult woman)
    - "female_lead" (main young heroine / female mage / female warrior)
+   - "female_mature" (mature woman / queen / noblewoman)
+   - "female_soft" (gentle / quiet / soft-spoken woman)
    - "male" (adult man / knight / soldier)
+   - "male_deep" (ultra-deep bass male warrior)
+   - "male_calm" (smooth calm noble male)
    - "protagonist" (young male hero / main swordsman)
    - "mentor" (old man / bearded elder / scarred veteran / grandfather)
    - "rival" (villain / arrogant commander / dark antagonist)
@@ -34,8 +46,8 @@ Rules:
    - "little_girl" (young girl / child female)
    - "little_boy" (young boy / child male)
    - "sidekick" (energetic teenage companion)
-3. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
-4. Return ONLY valid JSON in this exact format:
+5. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
+6. Return ONLY valid JSON in this exact format:
 {
   "turns": [
     {"voice_preset": "mentor", "speaker_name": "Torin", "text": "Exact spoken line here."}
@@ -62,17 +74,144 @@ def _extract_json_object(raw: str) -> Optional[dict]:
     return None
 
 
+def _norm_name(name: str) -> str:
+    return re.sub(r"\s+", " ", name.strip()).lower()
+
+
+def lookup_bound_voice(
+    speaker_name: str,
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    known_cast: Optional[dict[str, VoicePresetId]] = None,
+) -> Optional[VoicePresetId]:
+    """
+    Look up a character's bound voice preset (case-insensitive).
+    Series Voice Bible always takes priority over auto-discovered `known_cast`.
+    """
+    key = _norm_name(speaker_name)
+    if not key:
+        return None
+    for table in (voice_bible, known_cast):
+        if not table:
+            continue
+        for name, preset in table.items():
+            if _norm_name(name) == key and preset in VALID_PRESETS:
+                return preset
+    return None
+
+
+def apply_voice_bible_to_shot(
+    shot: Shot,
+    voice_bible: dict[str, VoicePresetId],
+) -> bool:
+    """
+    Enforce the Series Character Voice Bible on a shot, updating BOTH
+    `shot.voice_preset` AND any inline `[preset]` tags inside `shot.dialogue`
+    so a bound character never plays with an outdated inline tag.
+    Returns True if the shot was modified.
+    """
+    bound = lookup_bound_voice(shot.speaker_name, voice_bible=voice_bible)
+    if not bound:
+        return False
+
+    changed = False
+    if shot.voice_preset != bound:
+        shot.voice_preset = bound
+        changed = True
+
+    # If the shot has inline [preset] tags (e.g. from earlier multi-bubble OCR/cast)
+    # and belongs to this single named speaker, rewrite/clean them so bound voice wins!
+    if shot.dialogue.strip():
+        turns = parse_dialogue_turns(shot.dialogue, bound)
+        unique_presets = {p for p, _ in turns}
+        if len(turns) == 1:
+            clean_text = strip_voice_tags_for_display(shot.dialogue)
+            if clean_text != shot.dialogue:
+                shot.dialogue = clean_text
+                changed = True
+        elif len(unique_presets) == 1 and next(iter(unique_presets)) != bound:
+            shot.dialogue = " ".join(t for _, t in turns)
+            changed = True
+    return changed
+
+
+def _consolidate_panel_turns(
+    raw_turns: list[tuple[VoicePresetId, str, str]],
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    known_cast: Optional[dict[str, VoicePresetId]] = None,
+) -> tuple[VoicePresetId, str, str]:
+    """
+    Deterministic post-processor guaranteeing:
+    1. Any character present in `voice_bible` (or `known_cast`) ALWAYS uses their bound voice.
+    2. Multiple bubbles pointing to the SAME character (same `speaker_name`) are forced to
+       ONE single voice preset and merged into one continuous turn.
+    3. When a panel has only 1 speaking character, returns clean untagged dialogue so
+       later voice edits never fight hidden `[preset]` tags.
+    """
+    # Pass 1: Resolve Voice Bible / Known Cast and enforce 1 voice per speaker_name
+    speaker_to_preset: dict[str, VoicePresetId] = {}
+    resolved: list[tuple[VoicePresetId, str, str]] = []
+
+    for preset, speaker, line in raw_turns:
+        norm_sp = _norm_name(speaker)
+        bound = lookup_bound_voice(speaker, voice_bible=voice_bible, known_cast=known_cast)
+        if bound:
+            preset = bound
+        elif norm_sp and norm_sp in speaker_to_preset:
+            # Same character speaking a second bubble in this panel -> keep exact same voice!
+            preset = speaker_to_preset[norm_sp]
+
+        if norm_sp and norm_sp not in speaker_to_preset:
+            speaker_to_preset[norm_sp] = preset
+        resolved.append((preset, speaker, line))
+
+    # Pass 2: Merge consecutive turns from the same speaker (or identical voice preset)
+    # so 2 bubbles pointing to the same character become ONE unified spoken line!
+    merged: list[tuple[VoicePresetId, str, str]] = []
+    for preset, speaker, line in resolved:
+        norm_sp = _norm_name(speaker)
+        if merged:
+            prev_preset, prev_speaker, prev_line = merged[-1]
+            prev_norm = _norm_name(prev_speaker)
+            same_named_speaker = bool(norm_sp and prev_norm and norm_sp == prev_norm)
+            same_voice_no_conflict = (
+                preset == prev_preset
+                and (not norm_sp or not prev_norm or norm_sp == prev_norm)
+            )
+            if same_named_speaker or same_voice_no_conflict:
+                kept_speaker = prev_speaker or speaker
+                merged[-1] = (prev_preset, kept_speaker, f"{prev_line} {line}".strip())
+                continue
+        merged.append((preset, speaker, line))
+
+    primary_preset = merged[0][0]
+    named_speakers = [t[1] for t in merged if t[1].strip()]
+    unique_norm_speakers = {_norm_name(s) for s in named_speakers}
+    primary_speaker = named_speakers[0] if len(unique_norm_speakers) == 1 else ""
+
+    if len(merged) == 1:
+        return primary_preset, primary_speaker, merged[0][2]
+
+    unique_presets = {t[0] for t in merged}
+    if len(unique_presets) == 1:
+        combined = " ".join(t[2] for t in merged)
+        return primary_preset, primary_speaker, combined
+
+    script = "\n".join(f"[{preset}] {line}" for preset, _, line in merged)
+    return primary_preset, primary_speaker, script
+
+
 def auto_cast_panel_with_vision(
     panel_path: Path,
     fallback_dialogue: str = "",
     filename_hint: str = "",
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    known_cast: Optional[dict[str, VoicePresetId]] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """
     Use Gemini Vision (via GEMINI_API_KEY in backend/.env) to inspect a manga panel,
     identify every speaking character's gender/age/archetype from the artwork + bubble
-    tails, and return (primary_voice_preset, primary_speaker_name, formatted_script).
-    When multiple characters speak in one panel, formats each turn as `[preset] text`
-    so ALL voice engines (Qwen3, Gemini TTS, ElevenLabs) cast every bubble accurately.
+    tails, honor the Series Voice Bible & known cast, and return
+    (primary_voice_preset, primary_speaker_name, formatted_script).
     """
     api_key = _read_env_value("GEMINI_API_KEY")
     if not api_key or not panel_path.exists():
@@ -94,18 +233,30 @@ def auto_cast_panel_with_vision(
         img_bytes = panel_path.read_bytes()
 
     b64_img = base64.b64encode(img_bytes).decode("ascii")
-    hint_note = (
-        f"\nOCR text hint (may have merged bubbles or minor typos): {fallback_dialogue.strip()}"
-        if fallback_dialogue.strip()
-        else ""
-    )
+
+    extra_notes: list[str] = []
+    if voice_bible:
+        bible_lines = ", ".join(f'"{k}": "{v}"' for k, v in voice_bible.items())
+        extra_notes.append(
+            f"Series Character Voice Bible (MUST reuse these exact character names and voice_presets): {{{bible_lines}}}"
+        )
+    if known_cast:
+        cast_lines = ", ".join(f'"{k}": "{v}"' for k, v in known_cast.items())
+        extra_notes.append(
+            f"Already-cast characters in this manhwa (keep consistent): {{{cast_lines}}}"
+        )
+    if fallback_dialogue.strip():
+        extra_notes.append(
+            f"OCR text hint (may have merged bubbles or minor typos): {fallback_dialogue.strip()}"
+        )
+    prompt_text = _CAST_PROMPT + ("\n\n" + "\n".join(extra_notes) if extra_notes else "")
 
     payload = json.dumps(
         {
             "contents": [
                 {
                     "parts": [
-                        {"text": _CAST_PROMPT + hint_note},
+                        {"text": prompt_text},
                         {"inlineData": {"mimeType": mime_type, "data": b64_img}},
                     ]
                 }
@@ -151,33 +302,26 @@ def auto_cast_panel_with_vision(
             line = str(item.get("text", "")).strip()
             if not line:
                 continue
+            speaker = str(item.get("speaker_name", "")).strip()
             raw_preset = str(item.get("voice_preset", "male")).strip().lower()
             preset: VoicePresetId = (
                 raw_preset  # type: ignore[assignment]
                 if raw_preset in VALID_PRESETS
-                else infer_character_voice(dialogue=line, filename_hint=filename_hint)
+                else infer_character_voice(
+                    dialogue=line,
+                    speaker_name=speaker,
+                    filename_hint=filename_hint,
+                )
             )
-            speaker = str(item.get("speaker_name", "")).strip()
             turns.append((preset, speaker, line))
 
         if not turns:
             return None
 
-        primary_preset = turns[0][0]
-        unique_speakers = [t[1] for t in turns if t[1]]
-        primary_speaker = unique_speakers[0] if len(set(unique_speakers)) == 1 else ""
-
-        if len(turns) == 1:
-            return primary_preset, primary_speaker, turns[0][2]
-
-        # Multi-character panel: tag each turn with [preset] so every TTS engine
-        # switches to the exact matching character voice mid-panel!
-        unique_presets = {t[0] for t in turns}
-        if len(unique_presets) == 1:
-            combined = " ".join(t[2] for t in turns)
-            return primary_preset, primary_speaker, combined
-
-        script = "\n".join(f"[{preset}] {line}" for preset, _, line in turns)
-        return primary_preset, primary_speaker, script
+        return _consolidate_panel_turns(
+            turns,
+            voice_bible=voice_bible,
+            known_cast=known_cast,
+        )
 
     return None

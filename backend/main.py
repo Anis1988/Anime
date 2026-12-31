@@ -26,7 +26,11 @@ from models import (
     YouTubeDeployRequest,
 )
 from services.anime_renderer import render_episode, render_shot_preview, render_shorts_hook
-from services.cast_director import auto_cast_panel_with_vision
+from services.cast_director import (
+    apply_voice_bible_to_shot,
+    auto_cast_panel_with_vision,
+    lookup_bound_voice,
+)
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
 from services.sound_fx import SFX_CATALOG, generate_sfx_cue
@@ -125,13 +129,24 @@ def _find_episode(project: SeriesProject, episode_id: str) -> Episode:
 
 def _lookup_voice_bible(project: SeriesProject, speaker_name: str) -> VoicePresetId | None:
     """Case-insensitive lookup in the series-wide character Voice Bible."""
-    key = speaker_name.strip().lower()
-    if not key:
-        return None
+    return lookup_bound_voice(speaker_name, voice_bible=project.voice_bible)
+
+
+def _collect_known_cast(project: SeriesProject) -> dict[str, VoicePresetId]:
+    """Collect consistent character -> voice mappings across all episodes, Voice Bible first."""
+    cast: dict[str, VoicePresetId] = {}
+    for ep in project.episodes:
+        for s in ep.shots:
+            name = s.speaker_name.strip()
+            if name and name.lower() not in {k.lower() for k in cast}:
+                cast[name] = s.voice_preset
     for name, preset in project.voice_bible.items():
-        if name.strip().lower() == key:
-            return preset
-    return None
+        if name.strip():
+            for existing in list(cast.keys()):
+                if existing.lower() == name.strip().lower():
+                    del cast[existing]
+            cast[name.strip()] = preset
+    return cast
 
 
 @app.get("/api/health")
@@ -220,6 +235,7 @@ async def upload_panels(
 ) -> Episode:
     project = _load_project()
     ep = _find_episode(project, episode_id)
+    known_cast = _collect_known_cast(project)
 
     for upload in files:
         raw_name = upload.filename or "panel.png"
@@ -245,25 +261,33 @@ async def upload_panels(
                     p_path,
                     fallback_dialogue=detected_dialogue,
                     filename_hint=raw_name,
+                    voice_bible=project.voice_bible,
+                    known_cast=known_cast,
                 )
                 if vision_cast:
                     inferred_voice, speaker_name, detected_dialogue = vision_cast
-            bible_voice = _lookup_voice_bible(project, speaker_name)
-            if bible_voice:
-                inferred_voice = bible_voice
-            camera_move = _AUTO_CAMERA_SEQUENCE[idx % len(_AUTO_CAMERA_SEQUENCE)]
-            ep.shots.append(
-                Shot(
-                    id=uuid.uuid4().hex[:10],
-                    image_filename=p_path.name,
-                    image_url=f"/media/panels/{p_path.name}",
-                    camera_move=camera_move,
-                    transition="crossfade" if idx > 0 else "cut",
-                    speaker_name=speaker_name,
-                    voice_preset=inferred_voice,
-                    dialogue=detected_dialogue,
-                )
+            bound_voice = lookup_bound_voice(
+                speaker_name,
+                voice_bible=project.voice_bible,
+                known_cast=known_cast,
             )
+            if bound_voice:
+                inferred_voice = bound_voice
+            elif speaker_name.strip():
+                known_cast[speaker_name.strip()] = inferred_voice
+            camera_move = _AUTO_CAMERA_SEQUENCE[idx % len(_AUTO_CAMERA_SEQUENCE)]
+            shot = Shot(
+                id=uuid.uuid4().hex[:10],
+                image_filename=p_path.name,
+                image_url=f"/media/panels/{p_path.name}",
+                camera_move=camera_move,
+                transition="crossfade" if idx > 0 else "cut",
+                speaker_name=speaker_name,
+                voice_preset=inferred_voice,
+                dialogue=detected_dialogue,
+            )
+            apply_voice_bible_to_shot(shot, project.voice_bible)
+            ep.shots.append(shot)
 
     _save_project(project)
     return ep
@@ -274,12 +298,15 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
     """Inspect every panel image in an episode and auto-assign exact character voices, honoring the Series Voice Bible."""
     project = _load_project()
     ep = _find_episode(project, episode_id)
+    known_cast = dict(project.voice_bible)
     for shot in ep.shots:
         panel_path = PANELS_DIR / shot.image_filename
         vision_cast = auto_cast_panel_with_vision(
             panel_path,
             fallback_dialogue=shot.dialogue,
             filename_hint=shot.image_filename,
+            voice_bible=project.voice_bible,
+            known_cast=known_cast,
         )
         if vision_cast:
             shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -289,9 +316,16 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
                 speaker_name=shot.speaker_name,
                 filename_hint=shot.image_filename,
             )
-        bible_voice = _lookup_voice_bible(project, shot.speaker_name)
-        if bible_voice:
-            shot.voice_preset = bible_voice
+        bound = lookup_bound_voice(
+            shot.speaker_name,
+            voice_bible=project.voice_bible,
+            known_cast=known_cast,
+        )
+        if bound:
+            shot.voice_preset = bound
+        elif shot.speaker_name.strip():
+            known_cast[shot.speaker_name.strip()] = shot.voice_preset
+        apply_voice_bible_to_shot(shot, project.voice_bible)
     _save_project(project)
     return ep
 
@@ -300,6 +334,7 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
 def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
     project = _load_project()
     ep = _find_episode(project, episode_id)
+    known_cast = _collect_known_cast(project)
     for shot in ep.shots:
         if shot.id == shot_id:
             panel_path = PANELS_DIR / shot.image_filename
@@ -308,6 +343,8 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                 panel_path,
                 fallback_dialogue=ocr_text,
                 filename_hint=shot.image_filename,
+                voice_bible=project.voice_bible,
+                known_cast=known_cast,
             )
             if vision_cast:
                 shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -317,6 +354,7 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                     dialogue=shot.dialogue,
                     speaker_name=shot.speaker_name,
                 )
+            apply_voice_bible_to_shot(shot, project.voice_bible)
             _save_project(project)
             return shot
     raise HTTPException(status_code=404, detail="Shot not found")
@@ -330,7 +368,7 @@ async def quick_generate_video(
     """
     One-click Simple Mode endpoint:
     Streams uploaded picture(s), auto-slices comic pages/strips, reads speech bubbles
-    via OCR, assigns character-appropriate voices (female/male/little_girl/little_boy)
+    via OCR, assigns character-appropriate voices (honoring the Series Voice Bible)
     and smooth 2D anime camera choreography, and launches a high-quality render into
     project-root video_generated/.
     """
@@ -341,6 +379,7 @@ async def quick_generate_video(
     ep = _find_episode(project, episode_id) if episode_id else project.episodes[0]
     ep.shots = []
     ep.burn_subtitles = False
+    known_cast = dict(project.voice_bible)
 
     shot_idx = 0
     for upload in files:
@@ -365,22 +404,33 @@ async def quick_generate_video(
                 p_path,
                 fallback_dialogue=detected_dialogue,
                 filename_hint=raw_name,
+                voice_bible=project.voice_bible,
+                known_cast=known_cast,
             )
             if vision_cast:
                 inferred_voice, speaker_name, detected_dialogue = vision_cast
-            camera_move = _AUTO_CAMERA_SEQUENCE[shot_idx % len(_AUTO_CAMERA_SEQUENCE)]
-            ep.shots.append(
-                Shot(
-                    id=uuid.uuid4().hex[:10],
-                    image_filename=p_path.name,
-                    image_url=f"/media/panels/{p_path.name}",
-                    camera_move=camera_move,
-                    transition="crossfade" if shot_idx > 0 else "cut",
-                    speaker_name=speaker_name,
-                    voice_preset=inferred_voice,
-                    dialogue=detected_dialogue,
-                )
+            bound = lookup_bound_voice(
+                speaker_name,
+                voice_bible=project.voice_bible,
+                known_cast=known_cast,
             )
+            if bound:
+                inferred_voice = bound
+            elif speaker_name.strip():
+                known_cast[speaker_name.strip()] = inferred_voice
+            camera_move = _AUTO_CAMERA_SEQUENCE[shot_idx % len(_AUTO_CAMERA_SEQUENCE)]
+            shot = Shot(
+                id=uuid.uuid4().hex[:10],
+                image_filename=p_path.name,
+                image_url=f"/media/panels/{p_path.name}",
+                camera_move=camera_move,
+                transition="crossfade" if shot_idx > 0 else "cut",
+                speaker_name=speaker_name,
+                voice_preset=inferred_voice,
+                dialogue=detected_dialogue,
+            )
+            apply_voice_bible_to_shot(shot, project.voice_bible)
+            ep.shots.append(shot)
             shot_idx += 1
 
     _save_project(project)
@@ -579,6 +629,7 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
     if len(sliced_paths) <= 1:
         return ep
 
+    known_cast = _collect_known_cast(project)
     new_shots: list[Shot] = []
     for offset, p_path in enumerate(sliced_paths):
         detected_dialogue = extract_panel_dialogue(p_path)
@@ -588,24 +639,32 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             p_path,
             fallback_dialogue=detected_dialogue,
             filename_hint=p_path.name,
+            voice_bible=project.voice_bible,
+            known_cast=known_cast,
         )
         if vision_cast:
             inferred_voice, speaker_name, detected_dialogue = vision_cast
-        bible_voice = _lookup_voice_bible(project, speaker_name)
-        if bible_voice:
-            inferred_voice = bible_voice
-        new_shots.append(
-            Shot(
-                id=uuid.uuid4().hex[:10],
-                image_filename=p_path.name,
-                image_url=f"/media/panels/{p_path.name}",
-                camera_move=_AUTO_CAMERA_SEQUENCE[(shot_idx + offset) % len(_AUTO_CAMERA_SEQUENCE)],
-                transition="crossfade" if (shot_idx + offset) > 0 else "cut",
-                speaker_name=speaker_name,
-                voice_preset=inferred_voice,
-                dialogue=detected_dialogue,
-            )
+        bound_voice = lookup_bound_voice(
+            speaker_name,
+            voice_bible=project.voice_bible,
+            known_cast=known_cast,
         )
+        if bound_voice:
+            inferred_voice = bound_voice
+        elif speaker_name.strip():
+            known_cast[speaker_name.strip()] = inferred_voice
+        shot = Shot(
+            id=uuid.uuid4().hex[:10],
+            image_filename=p_path.name,
+            image_url=f"/media/panels/{p_path.name}",
+            camera_move=_AUTO_CAMERA_SEQUENCE[(shot_idx + offset) % len(_AUTO_CAMERA_SEQUENCE)],
+            transition="crossfade" if (shot_idx + offset) > 0 else "cut",
+            speaker_name=speaker_name,
+            voice_preset=inferred_voice,
+            dialogue=detected_dialogue,
+        )
+        apply_voice_bible_to_shot(shot, project.voice_bible)
+        new_shots.append(shot)
 
     ep.shots[shot_idx : shot_idx + 1] = new_shots
     _save_project(project)

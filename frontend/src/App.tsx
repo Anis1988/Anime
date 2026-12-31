@@ -149,16 +149,164 @@ export const App: React.FC = () => {
     });
   };
 
+const PRESET_TAG_LINE_RE =
+  /^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
+
+function rewriteDialogueVoiceTags(
+  dialogue: string,
+  newPreset: VoicePresetId,
+  onlyReplacePreset?: VoicePresetId
+): string {
+  const rawLines = dialogue.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (rawLines.length === 0) return dialogue;
+  const hasAnyTag = rawLines.some((l) => PRESET_TAG_LINE_RE.test(l));
+  if (!hasAnyTag) return dialogue;
+
+  const mapped = rawLines.map((ln) => {
+    const m = ln.match(PRESET_TAG_LINE_RE);
+    if (!m) {
+      return { preset: newPreset, text: ln.trim() };
+    }
+    const cur = m[1].toLowerCase() as VoicePresetId;
+    const text = m[2].trim();
+    if (!onlyReplacePreset || cur === onlyReplacePreset) {
+      return { preset: newPreset, text };
+    }
+    return { preset: cur, text };
+  });
+
+  const uniquePresets = new Set(mapped.map((t) => t.preset));
+  if (uniquePresets.size === 1) {
+    return mapped.map((t) => t.text).join(" ").trim();
+  }
+  return mapped.map((t) => `[${t.preset}] ${t.text}`).join("\n");
+}
+
   const handleSaveVoiceBibleEntry = (characterName: string, preset: VoicePresetId) => {
     if (!project) return;
     const clean = characterName.trim();
     if (!clean) return;
+    const cleanLower = clean.toLowerCase();
     const nextBible: Record<string, VoicePresetId> = { ...(project.voice_bible ?? {}) };
     for (const k of Object.keys(nextBible)) {
-      if (k.toLowerCase() === clean.toLowerCase()) delete nextBible[k];
+      if (k.trim().toLowerCase() === cleanLower) delete nextBible[k];
     }
     nextBible[clean] = preset;
-    void persistProject({ ...project, voice_bible: nextBible });
+
+    // Immediately enforce this bound character voice across ALL episodes (voice_preset + inline tags)
+    const nextEpisodes = project.episodes.map((ep) => ({
+      ...ep,
+      shots: ep.shots.map((s) => {
+        if (s.speaker_name.trim().toLowerCase() !== cleanLower) return s;
+        return {
+          ...s,
+          voice_preset: preset,
+          dialogue: rewriteDialogueVoiceTags(s.dialogue, preset),
+        };
+      }),
+    }));
+
+    setHasUnsavedEdits(true);
+    setStageMode("live");
+    void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
+  };
+
+  const handleBindCharacterVoice = (
+    shotId: string,
+    turnIdx: number,
+    characterName: string,
+    newPreset: VoicePresetId,
+    oldPreset: VoicePresetId,
+    syncAcrossManhwa: boolean
+  ): number => {
+    if (!project) return 0;
+    const cleanName = characterName.trim();
+    const cleanLower = cleanName.toLowerCase();
+
+    // 1. Update Series Voice Bible atomically when binding a named character
+    const nextBible: Record<string, VoicePresetId> = { ...(project.voice_bible ?? {}) };
+    if (turnIdx === 0 && cleanName) {
+      for (const k of Object.keys(nextBible)) {
+        if (k.trim().toLowerCase() === cleanLower) delete nextBible[k];
+      }
+      nextBible[cleanName] = newPreset;
+    }
+
+    // 2. Update target panel + all matching character panels across ALL episodes in ONE atomic save
+    let updatedCount = 0;
+    const nextEpisodes = project.episodes.map((ep) => ({
+      ...ep,
+      shots: ep.shots.map((s) => {
+        if (s.id === shotId) {
+          updatedCount += 1;
+          const rawLines = s.dialogue.split(/\r?\n/).filter((l) => l.trim().length > 0);
+          const hasTags = rawLines.some((l) => PRESET_TAG_LINE_RE.test(l));
+          if (!hasTags) {
+            return { ...s, voice_preset: newPreset };
+          }
+          const turns = rawLines.map((ln) => {
+            const m = ln.match(PRESET_TAG_LINE_RE);
+            return m
+              ? { preset: m[1].toLowerCase() as VoicePresetId, text: m[2].trim() }
+              : { preset: s.voice_preset, text: ln.trim() };
+          });
+          const mapped = turns.map((t, i) => {
+            if (i === turnIdx) return { ...t, preset: newPreset };
+            if (syncAcrossManhwa && t.preset === oldPreset) return { ...t, preset: newPreset };
+            return t;
+          });
+          const uniquePresets = new Set(mapped.map((t) => t.preset));
+          const nextDialogue =
+            uniquePresets.size === 1
+              ? mapped.map((t) => t.text).join(" ").trim()
+              : mapped.map((t) => `[${t.preset}] ${t.text}`).join("\n");
+          return {
+            ...s,
+            voice_preset: mapped[0]?.preset ?? newPreset,
+            dialogue: nextDialogue,
+          };
+        }
+
+        if (!syncAcrossManhwa) return s;
+
+        // If a character name is set, match EVERY panel across ALL episodes with that character name
+        if (cleanName) {
+          if (s.speaker_name.trim().toLowerCase() === cleanLower) {
+            updatedCount += 1;
+            return {
+              ...s,
+              voice_preset: newPreset,
+              dialogue: rewriteDialogueVoiceTags(s.dialogue, newPreset),
+            };
+          }
+          return s;
+        }
+
+        // Unnamed speaker fallback: sync unnamed shots across the manhwa that used oldPreset
+        if (!s.speaker_name.trim()) {
+          const hasInlineOld =
+            s.dialogue.toLowerCase().includes(`[${oldPreset.toLowerCase()}]`);
+          if (s.voice_preset === oldPreset || hasInlineOld) {
+            updatedCount += 1;
+            const nextDlg = rewriteDialogueVoiceTags(s.dialogue, newPreset, oldPreset);
+            const firstMatch = nextDlg.match(PRESET_TAG_LINE_RE);
+            return {
+              ...s,
+              voice_preset: firstMatch
+                ? (firstMatch[1].toLowerCase() as VoicePresetId)
+                : newPreset,
+              dialogue: nextDlg,
+            };
+          }
+        }
+        return s;
+      }),
+    }));
+
+    setHasUnsavedEdits(true);
+    setStageMode("live");
+    void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
+    return updatedCount;
   };
 
   const handleSaveVoiceBibleModal = (
@@ -176,10 +324,16 @@ export const App: React.FC = () => {
         ...ep,
         shots: ep.shots.map((s) => {
           const matched = lookup.get(s.speaker_name.trim().toLowerCase());
-          return matched ? { ...s, voice_preset: matched } : s;
+          if (!matched) return s;
+          return {
+            ...s,
+            voice_preset: matched,
+            dialogue: rewriteDialogueVoiceTags(s.dialogue, matched),
+          };
         }),
       }));
       setHasUnsavedEdits(true);
+      setStageMode("live");
     }
     void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
   };
@@ -796,6 +950,7 @@ export const App: React.FC = () => {
           onChangeShot={handleUpdateShot}
           onUpdateEpisode={updateActiveEpisode}
           onSaveVoiceBibleEntry={handleSaveVoiceBibleEntry}
+          onBindCharacterVoice={handleBindCharacterVoice}
           onEpisodeReplaced={(updatedEp) => {
             replaceEpisodeInProject(updatedEp);
             setHasUnsavedEdits(true);

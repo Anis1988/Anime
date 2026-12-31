@@ -27,6 +27,14 @@ interface ShotInspectorProps {
   onChangeShot: (updated: Shot) => void;
   onUpdateEpisode: (patch: Partial<Episode>) => void;
   onSaveVoiceBibleEntry: (characterName: string, preset: VoicePresetId) => void;
+  onBindCharacterVoice: (
+    shotId: string,
+    turnIdx: number,
+    characterName: string,
+    newPreset: VoicePresetId,
+    oldPreset: VoicePresetId,
+    syncAcrossManhwa: boolean
+  ) => number;
   onEpisodeReplaced: (ep: Episode) => void;
   onRender: () => void;
 }
@@ -144,6 +152,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   onChangeShot,
   onUpdateEpisode,
   onSaveVoiceBibleEntry,
+  onBindCharacterVoice,
   onEpisodeReplaced,
   onRender,
 }) => {
@@ -192,48 +201,40 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     });
   };
 
+  const handleMergeIntoOneVoice = () => {
+    const primaryPreset = turns[0]?.preset ?? shot.voice_preset;
+    const mergedText = turns
+      .map((t) => t.text.trim())
+      .filter(Boolean)
+      .join(" ");
+    onChangeShot({
+      ...shot,
+      voice_preset: primaryPreset,
+      dialogue: mergedText,
+    });
+    setSyncNotice("Merged into 1 voice");
+    window.setTimeout(() => setSyncNotice(null), 3000);
+  };
+
   const handleVoiceChange = (turnIdx: number, newPreset: VoicePresetId) => {
     const oldPreset = turns[turnIdx]?.preset ?? shot.voice_preset;
     if (oldPreset === newPreset) return;
 
-    // If this shot has a character speaker name, also save to Series Voice Bible
-    if (turnIdx === 0 && shot.speaker_name.trim()) {
-      onSaveVoiceBibleEntry(shot.speaker_name.trim(), newPreset);
-    }
-
-    if (!syncAcrossEpisode) {
-      const next = turns.map((t, i) => (i === turnIdx ? { ...t, preset: newPreset } : t));
-      applyTurns(next);
-      return;
-    }
-
-    let updatedPanels = 0;
-    const nextShots = episode.shots.map((s) => {
-      const sTurns = parseTurns(s.dialogue, s.voice_preset);
-      const hasMatch = sTurns.some((t) => t.preset === oldPreset) || s.voice_preset === oldPreset;
-      if (!hasMatch && s.id !== shot.id) return s;
-
-      const mappedTurns = sTurns.map((t, i) => {
-        if (s.id === shot.id && i === turnIdx) return { ...t, preset: newPreset };
-        if (t.preset === oldPreset) return { ...t, preset: newPreset };
-        return t;
-      });
-
-      updatedPanels += 1;
-      if (!s.dialogue.trim()) {
-        return { ...s, voice_preset: newPreset };
-      }
-      const { dialogue, primaryPreset } = serializeTurns(mappedTurns);
-      return {
-        ...s,
-        dialogue,
-        voice_preset: primaryPreset,
-      };
-    });
-
-    onUpdateEpisode({ shots: nextShots });
+    const updatedPanels = onBindCharacterVoice(
+      shot.id,
+      turnIdx,
+      shot.speaker_name,
+      newPreset,
+      oldPreset,
+      syncAcrossEpisode
+    );
+    const charLabel = shot.speaker_name.trim();
     setSyncNotice(
-      updatedPanels > 1 ? `Synced across ${updatedPanels} panels` : "Updated on this panel"
+      charLabel
+        ? `Locked ${charLabel} (${updatedPanels} panel${updatedPanels === 1 ? "" : "s"})`
+        : updatedPanels > 1
+          ? `Synced across ${updatedPanels} panels`
+          : "Updated on this panel"
     );
     window.setTimeout(() => setSyncNotice(null), 3000);
   };
@@ -384,7 +385,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
           <div className="mb-2 flex items-center justify-between text-[10px]">
             <label
               className="flex cursor-pointer items-center gap-1.5 text-studio-muted hover:text-studio-ink"
-              title="When enabled, changing a character's voice automatically updates all other panels using that voice"
+              title="Locks this character's voice in the Series Voice Bible and applies it across every panel in the whole manhwa"
             >
               <input
                 type="checkbox"
@@ -392,7 +393,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                 onChange={(e) => setSyncAcrossEpisode(e.target.checked)}
                 className="accent-studio-cobalt"
               />
-              Auto-sync voice across panels
+              Lock voice across whole manhwa
             </label>
             {syncNotice && <span className="font-medium text-emerald-400">{syncNotice}</span>}
           </div>
@@ -459,14 +460,26 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
               </div>
             ))}
 
-            <button
-              type="button"
-              onClick={() => applyTurns([...turns, { preset: "female_lead", text: "" }])}
-              className="flex w-full items-center justify-center gap-1 rounded-md border border-dashed border-studio-border py-1 text-[11px] text-studio-muted hover:border-studio-cobalt hover:text-studio-ink"
-            >
-              <Plus className="h-3 w-3" />
-              Add Another Speaker Line
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => applyTurns([...turns, { preset: "female_lead", text: "" }])}
+                className="flex flex-1 items-center justify-center gap-1 rounded-md border border-dashed border-studio-border py-1 text-[11px] text-studio-muted hover:border-studio-cobalt hover:text-studio-ink"
+              >
+                <Plus className="h-3 w-3" />
+                Add Speaker Line
+              </button>
+              {turns.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleMergeIntoOneVoice}
+                  title="Combine all speech bubbles in this panel into 1 single character voice"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/20"
+                >
+                  Merge 1 Voice
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
