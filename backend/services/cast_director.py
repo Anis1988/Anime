@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import mimetypes
@@ -22,6 +23,139 @@ from services.voice_engine import (
 )
 
 VALID_PRESETS: set[str] = set(VOICE_MAP.keys())
+
+_PREFERRED_VISION_MODELS = (
+    "gemma4:26b",
+    "qwen3-vl:8b",
+    "qwen3.8:27b",
+    "gemma4:12b",
+    "qwen3-vl",
+    "gemma4",
+    "qwen2.5vl",
+    "gemma3",
+    "llama3.2-vision",
+    "minicpm-v",
+    "llava",
+)
+
+
+def _ollama_host_port() -> tuple[str, int]:
+    raw = (_read_env_value("OLLAMA_HOST") or "127.0.0.1:11434").strip()
+    raw = re.sub(r"^https?://", "", raw).split("/")[0]
+    if ":" in raw:
+        host, port_s = raw.rsplit(":", 1)
+        try:
+            return host or "127.0.0.1", int(port_s)
+        except ValueError:
+            return host or "127.0.0.1", 11434
+    return raw or "127.0.0.1", 11434
+
+
+def discover_ollama_vision_model() -> Optional[str]:
+    """Detect a running local Ollama server and pick the best installed vision model."""
+    host, port = _ollama_host_port()
+    conn = http.client.HTTPConnection(host, port, timeout=1.5)
+    try:
+        conn.request("GET", "/api/tags")
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+    models = [str(m.get("name", "")).strip() for m in data.get("models", []) if m.get("name")]
+    if not models:
+        return None
+
+    override = _read_env_value("OLLAMA_VISION_MODEL")
+    if override:
+        for m in models:
+            if m == override or m.startswith(f"{override}:"):
+                return m
+        return override
+
+    for pref in _PREFERRED_VISION_MODELS:
+        for m in models:
+            low = m.lower()
+            if low == pref or low.startswith(f"{pref}:") or pref in low:
+                return m
+    return None
+
+
+def _call_ollama_vision_cast(
+    prompt_text: str,
+    b64_img: str,
+    filename_hint: str,
+    voice_bible: Optional[dict[str, VoicePresetId]],
+    known_cast: Optional[dict[str, VoicePresetId]],
+) -> Optional[tuple[VoicePresetId, str, str]]:
+    """Run 100% local Vision casting via Ollama (zero API keys, auto-unloads after 2m)."""
+    model_name = discover_ollama_vision_model()
+    if not model_name:
+        return None
+
+    host, port = _ollama_host_port()
+    body_bytes = json.dumps(
+        {
+            "model": model_name,
+            "stream": False,
+            "format": "json",
+            "keep_alive": "2m",
+            "options": {"temperature": 0.1},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt_text,
+                    "images": [b64_img],
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    conn = http.client.HTTPConnection(host, port, timeout=90)
+    try:
+        conn.request("POST", "/api/chat", body=body_bytes, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        body = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+
+    raw_text = str(body.get("message", {}).get("content", "")).strip()
+    parsed = _extract_json_object(raw_text)
+    if not parsed or not isinstance(parsed.get("turns"), list):
+        return None
+
+    turns: list[tuple[VoicePresetId, str, str]] = []
+    for item in parsed["turns"]:
+        if not isinstance(item, dict):
+            continue
+        line = str(item.get("text", "")).strip()
+        if not line:
+            continue
+        speaker = str(item.get("speaker_name", "")).strip()
+        raw_preset = str(item.get("voice_preset", "male")).strip().lower()
+        preset: VoicePresetId = (
+            raw_preset  # type: ignore[assignment]
+            if raw_preset in VALID_PRESETS
+            else infer_character_voice(
+                dialogue=line,
+                speaker_name=speaker,
+                filename_hint=filename_hint,
+            )
+        )
+        turns.append((preset, speaker, line))
+
+    if not turns:
+        return None
+
+    return _consolidate_panel_turns(turns, voice_bible=voice_bible, known_cast=known_cast)
 
 _CAST_PROMPT = """You are an expert anime dubbing voice-casting director analyzing a manga/manhwa panel image.
 
@@ -213,11 +347,10 @@ def auto_cast_panel_with_vision(
     tails, honor the Series Voice Bible & known cast, and return
     (primary_voice_preset, primary_speaker_name, formatted_script).
     """
-    api_key = _read_env_value("GEMINI_API_KEY")
-    if not api_key or not panel_path.exists():
+    if not panel_path.exists():
         return None
 
-    # Downscale large 4K panels to <=1280px JPEG in memory so Vision responds in ~1-2s
+    # Downscale large 4K panels to <=1280px JPEG in memory so Vision responds fast
     try:
         with Image.open(panel_path) as im:
             im = im.convert("RGB")
@@ -250,6 +383,22 @@ def auto_cast_panel_with_vision(
             f"OCR text hint (may have merged bubbles or minor typos): {fallback_dialogue.strip()}"
         )
     prompt_text = _CAST_PROMPT + ("\n\n" + "\n".join(extra_notes) if extra_notes else "")
+
+    # 1. Primary: 100% Local Ollama Vision (free, zero API keys)
+    local_cast = _call_ollama_vision_cast(
+        prompt_text,
+        b64_img,
+        filename_hint=filename_hint,
+        voice_bible=voice_bible,
+        known_cast=known_cast,
+    )
+    if local_cast is not None:
+        return local_cast
+
+    # 2. Fallback: Optional Cloud Gemini Vision (only when GEMINI_API_KEY is set)
+    api_key = _read_env_value("GEMINI_API_KEY")
+    if not api_key:
+        return None
 
     payload = json.dumps(
         {

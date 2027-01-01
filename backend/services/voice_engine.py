@@ -24,11 +24,13 @@ PROJECT_ROOT = BACKEND_ROOT.parent
 TTS_PYTHON = BACKEND_ROOT / ".tts_venv" / "bin" / "python"
 QWEN3_WORKER = Path(__file__).resolve().parent / "qwen3_worker.py"
 QWEN3_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_voicedesign_8bit"
+QWEN3_BASE_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_base_8bit"
+VOICE_ANCHOR_DIR = BACKEND_ROOT / "storage" / "voice_anchors"
 KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
 VOICE_CACHE_DIR = BACKEND_ROOT / "storage" / "voice_cache"
-VOICE_CACHE_VERSION = "v2_studio_clean"
+VOICE_CACHE_VERSION = "v3_voice_lock"
 
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
@@ -248,9 +250,10 @@ _DRAMATIC_WORDS_RE = re.compile(
 
 
 class _Qwen3Client:
-    """Thread-safe persistent Apple Silicon MLX client for Qwen3-TTS 1.7B VoiceDesign."""
+    """Thread-safe persistent Apple Silicon MLX client for Qwen3-TTS 1.7B (VoiceDesign & Base Cloning)."""
 
-    def __init__(self) -> None:
+    def __init__(self, model_dir: Path) -> None:
+        self._model_dir = model_dir
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[str]] = None
         self._disabled = False
@@ -260,7 +263,7 @@ class _Qwen3Client:
             not self._disabled
             and TTS_PYTHON.exists()
             and QWEN3_WORKER.exists()
-            and (QWEN3_MODEL_DIR / "model.safetensors").exists()
+            and (self._model_dir / "model.safetensors").exists()
         )
 
     def _ensure_started(self) -> bool:
@@ -270,7 +273,7 @@ class _Qwen3Client:
             return True
         try:
             self._proc = subprocess.Popen(
-                [str(TTS_PYTHON), str(QWEN3_WORKER), str(QWEN3_MODEL_DIR)],
+                [str(TTS_PYTHON), str(QWEN3_WORKER), str(self._model_dir)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -290,17 +293,10 @@ class _Qwen3Client:
             self._proc = None
             return False
 
-    def synthesize(self, text: str, instruct: str, out_wav: Path, temperature: float = 0.85) -> bool:
+    def _send(self, payload: dict, out_wav: Path) -> bool:
         with self._lock:
             if not self._ensure_started() or not self._proc or not self._proc.stdin or not self._proc.stdout:
                 return False
-            payload = {
-                "text": text,
-                "instruct": instruct,
-                "language": "English",
-                "temperature": temperature,
-                "out_path": str(out_wav),
-            }
             try:
                 self._proc.stdin.write(json.dumps(payload) + "\n")
                 self._proc.stdin.flush()
@@ -314,8 +310,114 @@ class _Qwen3Client:
                 self._proc = None
                 return False
 
+    def synthesize(self, text: str, instruct: str, out_wav: Path, temperature: float = 0.85) -> bool:
+        return self._send(
+            {
+                "text": text,
+                "instruct": instruct,
+                "language": "English",
+                "temperature": temperature,
+                "out_path": str(out_wav),
+            },
+            out_wav,
+        )
 
-_QWEN3 = _Qwen3Client()
+    def clone(
+        self,
+        text: str,
+        ref_audio: Path,
+        ref_text: str,
+        out_wav: Path,
+        temperature: float = 0.78,
+    ) -> bool:
+        return self._send(
+            {
+                "text": text,
+                "ref_audio": str(ref_audio),
+                "ref_text": ref_text,
+                "language": "English",
+                "temperature": temperature,
+                "out_path": str(out_wav),
+            },
+            out_wav,
+        )
+
+
+_QWEN3 = _Qwen3Client(QWEN3_MODEL_DIR)
+_QWEN3_BASE = _Qwen3Client(QWEN3_BASE_MODEL_DIR)
+_ANCHOR_LOCK = threading.Lock()
+
+_VOICE_ANCHOR_LINES: dict[VoicePresetId, str] = {
+    "female": "Listen closely to what I am saying. Every choice we make tonight will change everything.",
+    "female_lead": "Do not look away now. I promised I would stand beside you until the very end.",
+    "female_mature": "Control your temper and observe the room. Power belongs to those who stay composed.",
+    "female_soft": "Please stay just a little longer. I am still afraid of losing this quiet moment.",
+    "male": "Stand your ground and keep your eyes forward. We finish what we started tonight.",
+    "male_deep": "You think steel alone can stop me. Step forward and witness true strength.",
+    "male_calm": "There is no need to rush. Every move on this board has already been decided.",
+    "protagonist": "I will not back down from anyone. Watch me break through every single wall ahead.",
+    "little_girl": "Look over there! The lights are glowing brighter than I have ever seen before!",
+    "little_boy": "Hey, wait up for me! I can run just as fast as the rest of you!",
+    "rival": "How pathetic. You really believed you could challenge my throne with that resolve.",
+    "mentor": "Remember your breathing, young one. A calm mind cuts deeper than any reckless blade.",
+    "sidekick": "No way, did you actually pull that off?! That was the coolest thing ever!",
+    "monster": "Tremble before the abyss. Your fragile world will crumble into shadow and ash.",
+    "narrator": "In the silence before dawn, a single forgotten promise began to reshape the kingdom.",
+}
+
+
+def is_qwen3_voice_lock_available() -> bool:
+    return _QWEN3_BASE.available()
+
+
+def _ensure_voice_anchor(
+    voice_preset: VoicePresetId,
+    speaker_name: str = "",
+) -> Optional[tuple[Path, str]]:
+    """
+    Return a persistent 3-5 second master reference clip `(wav_path, ref_text)` for
+    a character/preset so Qwen3-TTS Base ICL cloning locks their exact vocal identity
+    across the entire manhwa with zero timbre drift.
+    """
+    clean_sp = re.sub(r"[^a-z0-9]+", "_", speaker_name.strip().lower()).strip("_")
+    slug = f"char_{clean_sp}_{voice_preset}" if clean_sp else f"preset_{voice_preset}"
+    VOICE_ANCHOR_DIR.mkdir(parents=True, exist_ok=True)
+    anchor_wav = VOICE_ANCHOR_DIR / f"{slug}.wav"
+    anchor_meta = VOICE_ANCHOR_DIR / f"{slug}.json"
+
+    with _ANCHOR_LOCK:
+        if anchor_wav.exists() and anchor_wav.stat().st_size > 4096 and anchor_meta.exists():
+            try:
+                meta = json.loads(anchor_meta.read_text(encoding="utf-8"))
+                ref_text = str(meta.get("ref_text", "")).strip()
+                if ref_text:
+                    return anchor_wav, ref_text
+            except (OSError, ValueError):
+                pass
+
+        if not _QWEN3.available():
+            return None
+
+        ref_text = _VOICE_ANCHOR_LINES.get(voice_preset, _VOICE_ANCHOR_LINES["male"])
+        instruct = _build_voice_design_instruct(voice_preset, "normal")
+        tmp_wav = anchor_wav.with_suffix(".tmp.wav")
+        ok = _QWEN3.synthesize(ref_text, instruct, tmp_wav, temperature=0.72)
+        if ok and tmp_wav.exists() and tmp_wav.stat().st_size > 4096:
+            tmp_wav.replace(anchor_wav)
+            anchor_meta.write_text(
+                json.dumps(
+                    {
+                        "ref_text": ref_text,
+                        "voice_preset": voice_preset,
+                        "speaker_name": speaker_name.strip(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            return anchor_wav, ref_text
+        tmp_wav.unlink(missing_ok=True)
+        return None
 
 
 def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -> str:
@@ -1022,11 +1124,12 @@ async def synthesize_speech(
     vfx: str = "none",
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
+    speaker_name: str = "",
 ) -> Optional[Path]:
     """
     Synthesize genuinely natural, scene-aware human & monster anime dialogue
     (including multi-character `[preset] line` panels) across Gemini TTS, ElevenLabs,
-    Qwen3-TTS 1.7B, Kokoro-82M, and Edge-TTS.
+    Qwen3-TTS 1.7B Voice Lock (Base ICL), Qwen3-TTS VoiceDesign, Kokoro-82M, and Edge-TTS.
     """
     turns = parse_dialogue_turns(text, voice_preset)
     if not turns:
@@ -1040,6 +1143,7 @@ async def synthesize_speech(
             vfx=vfx,
             camera_move=camera_move,
             voice_engine=voice_engine,
+            speaker_name=speaker_name,
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1048,6 +1152,7 @@ async def synthesize_speech(
         for idx, (turn_preset, turn_text) in enumerate(turns):
             # Keep per-turn intermediates lossless WAV so stitching has zero generation loss
             turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.wav")
+            turn_speaker = speaker_name if turn_preset == voice_preset else ""
             res = await _synthesize_single_turn(
                 turn_text,
                 turn_preset,
@@ -1055,6 +1160,7 @@ async def synthesize_speech(
                 vfx=vfx,
                 camera_move=camera_move,
                 voice_engine=voice_engine,
+                speaker_name=turn_speaker,
             )
             if res and res.exists():
                 turn_files.append(res)
@@ -1072,6 +1178,7 @@ async def _synthesize_single_turn(
     vfx: str = "none",
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
+    speaker_name: str = "",
 ) -> Optional[Path]:
     spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
@@ -1083,8 +1190,10 @@ async def _synthesize_single_turn(
 
     # Persistent lossless WAV voice cache: skips TTS & saves API credits on unchanged panels
     VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_tag = "lock" if (voice_engine == "local" and _QWEN3_BASE.available()) else "std"
+    norm_sp = speaker_name.strip().lower()
     cache_key = hashlib.sha256(
-        f"{VOICE_CACHE_VERSION}|{voice_engine}|{voice_preset}|{mood}|{spoken_text}".encode("utf-8")
+        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{norm_sp}|{mood}|{spoken_text}".encode("utf-8")
     ).hexdigest()[:24]
     cache_wav = VOICE_CACHE_DIR / f"{cache_key}.wav"
     if cache_wav.exists() and cache_wav.stat().st_size > 4096:
@@ -1147,8 +1256,27 @@ async def _synthesize_single_turn(
                 return done
         el_mp3.unlink(missing_ok=True)
 
-    # 1. Primary: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
+    # 1a. Primary: Local Qwen3-TTS 1.7B Base Voice Cloning Lock (100% consistent character voice)
     qwen_wav = output_path.with_suffix(".qwen3.wav")
+    if _QWEN3_BASE.available():
+        anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
+        if anchor is not None:
+            ref_wav, ref_text = anchor
+            ok = await asyncio.to_thread(
+                _QWEN3_BASE.clone,
+                spoken_text,
+                ref_wav,
+                ref_text,
+                qwen_wav,
+                0.82 if mood in ("battle", "monster") else 0.74,
+            )
+            if ok:
+                done = _finalize_cached(qwen_wav)
+                if done:
+                    return done
+            qwen_wav.unlink(missing_ok=True)
+
+    # 1b. Secondary Qwen3: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
     if _QWEN3.available():
         instruct = _build_voice_design_instruct(voice_preset, mood)
         ok = await asyncio.to_thread(
@@ -1267,6 +1395,7 @@ def synthesize_sync(
     vfx: str = "none",
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
+    speaker_name: str = "",
 ) -> Optional[Path]:
     return asyncio.run(
         synthesize_speech(
@@ -1276,5 +1405,6 @@ def synthesize_sync(
             vfx=vfx,
             camera_move=camera_move,
             voice_engine=voice_engine,
+            speaker_name=speaker_name,
         )
     )

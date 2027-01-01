@@ -1194,6 +1194,7 @@ def render_episode(
                 vfx=shot.vfx,
                 camera_move=shot.camera_move,
                 voice_engine=episode.voice_engine,
+                speaker_name=shot.speaker_name,
             )
 
         sfx_path = generate_scene_sfx(
@@ -1599,6 +1600,7 @@ def render_shot_preview(
             vfx=shot.vfx,
             camera_move=shot.camera_move,
             voice_engine=episode.voice_engine,
+            speaker_name=shot.speaker_name,
         )
 
     sfx_path = generate_scene_sfx(

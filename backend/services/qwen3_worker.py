@@ -1,10 +1,13 @@
 """
-Persistent local Qwen3-TTS 1.7B VoiceDesign MLX worker process.
-Runs inside backend/.tts_venv on Apple Silicon Metal GPU so the 2B-parameter
-expressive voice-acting model stays warm in unified memory across shots.
+Persistent local Qwen3-TTS 1.7B MLX worker process.
+Supports BOTH:
+  - VoiceDesign (`qwen3_tts_voicedesign_8bit`): designs a new voice from text description
+  - Base Voice Cloning (`qwen3_tts_base_8bit`): locks & clones a character's exact voice
+    across the whole manhwa using ICL reference audio (`ref_audio` + `ref_text`)
 
+Runs inside backend/.tts_venv on Apple Silicon Metal GPU so the 1.7B model stays
+warm in unified memory across shots.
 Protocol: newline-delimited JSON on stdin -> newline-delimited JSON on stdout.
-All library stdout logs are redirected to stderr to keep the JSON pipe clean.
 """
 from __future__ import annotations
 
@@ -45,7 +48,17 @@ def main() -> int:
         real_stdout.flush()
         return 1
 
-    real_stdout.write(json.dumps({"ready": True, "sample_rate": int(getattr(model, "sample_rate", 24000))}) + "\n")
+    tts_model_type = str(getattr(getattr(model, "config", None), "tts_model_type", "voice_design"))
+    real_stdout.write(
+        json.dumps(
+            {
+                "ready": True,
+                "model_type": tts_model_type,
+                "sample_rate": int(getattr(model, "sample_rate", 24000)),
+            }
+        )
+        + "\n"
+    )
     real_stdout.flush()
 
     for raw_line in sys.stdin:
@@ -58,22 +71,36 @@ def main() -> int:
                 break
 
             text = str(req["text"]).strip()
-            instruct = str(req["instruct"]).strip()
             out_path = Path(req["out_path"])
             language = str(req.get("language", "English"))
-            temperature = float(req.get("temperature", 0.85))
+            temperature = float(req.get("temperature", 0.80))
             max_tokens = int(req.get("max_tokens", 1024))
+            ref_audio = req.get("ref_audio")
+            ref_text = req.get("ref_text")
 
             with contextlib.redirect_stdout(sys.stderr):
-                results = list(
-                    model.generate_voice_design(
-                        text=text,
-                        instruct=instruct,
-                        language=language,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
+                if ref_audio and ref_text and tts_model_type == "base":
+                    results = list(
+                        model.generate(
+                            text=text,
+                            lang_code=language,
+                            ref_audio=str(ref_audio),
+                            ref_text=str(ref_text),
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
                     )
-                )
+                else:
+                    instruct = str(req.get("instruct", "")).strip()
+                    results = list(
+                        model.generate_voice_design(
+                            text=text,
+                            instruct=instruct,
+                            language=language,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                        )
+                    )
 
             if not results:
                 raise RuntimeError("Qwen3-TTS returned no audio chunks")
@@ -82,7 +109,6 @@ def main() -> int:
             audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
             sr = int(getattr(results[0], "sample_rate", None) or getattr(model, "sample_rate", 24000))
 
-            # Trim excessive trailing silence while keeping natural breath tail
             if audio.size > int(sr * 0.2):
                 peak = float(np.max(np.abs(audio))) or 1.0
                 if peak > 0.98:
