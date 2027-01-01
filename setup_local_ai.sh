@@ -23,12 +23,31 @@ print("  ✓ Qwen3-TTS Base Voice Cloning model ready at:", path)
 PYEOF
 
 echo ""
-echo "[2/3] Installing & starting local Ollama..."
+echo "[2/3] Installing local Ollama (on-demand — managed by ./start.sh)..."
 if ! command -v ollama >/dev/null 2>&1; then
   brew install ollama
 fi
-brew services start ollama >/dev/null 2>&1 || true
-sleep 2
+# Stop any permanent Homebrew background daemon so Ollama only runs when AniForge runs
+brew services stop ollama >/dev/null 2>&1 || true
+
+TEMP_OLLAMA_PID=""
+cleanup_setup() {
+  if [ -n "$TEMP_OLLAMA_PID" ]; then
+    kill "$TEMP_OLLAMA_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup_setup EXIT INT TERM
+
+if ! nc -z 127.0.0.1 11434 >/dev/null 2>&1; then
+  ollama serve >/dev/null 2>&1 &
+  TEMP_OLLAMA_PID=$!
+  for i in $(seq 1 15); do
+    if nc -z 127.0.0.1 11434 >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.4
+  done
+fi
 
 echo ""
 echo "[3/3] Pulling Local Vision Casting model (qwen3-vl:8b, ~6.2 GB)..."
@@ -39,5 +58,6 @@ echo "============================================================"
 echo " READY! 100% Local AI is active (zero API keys needed):"
 echo "   • Character Voice Lock: Qwen3-TTS 1.7B Base (MLX 8-bit)"
 echo "   • Visual Voice Casting: Ollama qwen3-vl:8b"
+echo "   • Ollama starts/stops automatically with ./start.sh"
 echo "============================================================"
 ollama list
