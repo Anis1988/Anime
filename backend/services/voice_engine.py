@@ -370,6 +370,13 @@ def is_qwen3_voice_lock_available() -> bool:
     return _QWEN3_BASE.available()
 
 
+def _canonical_anchor_speaker(speaker_name: str) -> str:
+    """Strip emotion parentheticals and punctuation so one character always maps to one anchor."""
+    base = re.sub(r"\s*\([^)]*\)", "", speaker_name or "").strip()
+    base = re.sub(r"\s*[-:]\s*.*$", "", base).strip()
+    return re.sub(r"[^a-z0-9]+", "_", base.lower()).strip("_")
+
+
 def _ensure_voice_anchor(
     voice_preset: VoicePresetId,
     speaker_name: str = "",
@@ -379,7 +386,7 @@ def _ensure_voice_anchor(
     a character/preset so Qwen3-TTS Base ICL cloning locks their exact vocal identity
     across the entire manhwa with zero timbre drift.
     """
-    clean_sp = re.sub(r"[^a-z0-9]+", "_", speaker_name.strip().lower()).strip("_")
+    clean_sp = _canonical_anchor_speaker(speaker_name)
     slug = f"char_{clean_sp}_{voice_preset}" if clean_sp else f"preset_{voice_preset}"
     VOICE_ANCHOR_DIR.mkdir(parents=True, exist_ok=True)
     anchor_wav = VOICE_ANCHOR_DIR / f"{slug}.wav"
@@ -1026,10 +1033,48 @@ async def _try_edge_tts(text: str, voice: str, rate_str: str, raw_out: Path) -> 
     return False
 
 
+_PRESET_CHOICES = (
+    "female_lead|female_mature|female_soft|female|"
+    "male_deep|male_calm|male|protagonist|mentor|rival|"
+    "monster|little_girl|little_boy|sidekick|narrator"
+)
 _PRESET_TURN_RE = re.compile(
-    r"^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.+)$",
+    rf"^\s*\[(?:(?P<speaker>[^\]|]+?)\s*\|\s*)?(?P<preset>{_PRESET_CHOICES})\]\s*(?P<body>.+)$",
     re.IGNORECASE,
 )
+
+
+def parse_dialogue_turns_detailed(
+    text: str,
+    default_preset: VoicePresetId,
+    default_speaker: str = "",
+) -> list[tuple[VoicePresetId, str, str]]:
+    """
+    Parse single- or multi-speaker dialogue lines formatted as either
+    `[SpeakerName|preset] dialogue` or `[preset] dialogue`.
+    Returns a list of `(voice_preset, speaker_name, line_text)` tuples.
+    """
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    has_preset_tags = any(_PRESET_TURN_RE.match(ln) for ln in lines)
+    if not has_preset_tags:
+        return [(default_preset, default_speaker.strip(), text.strip())]
+
+    turns: list[tuple[VoicePresetId, str, str]] = []
+    for ln in lines:
+        m = _PRESET_TURN_RE.match(ln)
+        if m:
+            preset = m.group("preset").lower()
+            sp = (m.group("speaker") or "").strip()
+            if not sp and preset == default_preset:
+                sp = default_speaker.strip()
+            body = m.group("body").strip()
+            if body:
+                turns.append((preset, sp, body))  # type: ignore[arg-type]
+        else:
+            turns.append((default_preset, default_speaker.strip(), ln))
+    return turns
 
 
 def parse_dialogue_turns(
@@ -1037,32 +1082,14 @@ def parse_dialogue_turns(
     default_preset: VoicePresetId,
 ) -> list[tuple[VoicePresetId, str]]:
     """
-    Parse optional multi-speaker lines formatted as `[preset] dialogue` so panels with
-    multiple speaking characters (e.g. an old man + a woman + a monster) synthesize
-    each bubble with its exact matching voice across ALL engines.
+    Parse optional multi-speaker lines formatted as `[Speaker|preset] dialogue` or
+    `[preset] dialogue` into `(voice_preset, line_text)` tuples.
     """
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return []
-    has_preset_tags = any(_PRESET_TURN_RE.match(ln) for ln in lines)
-    if not has_preset_tags:
-        return [(default_preset, text.strip())]
-
-    turns: list[tuple[VoicePresetId, str]] = []
-    for ln in lines:
-        m = _PRESET_TURN_RE.match(ln)
-        if m:
-            preset = m.group(1).lower()
-            body = m.group(2).strip()
-            if body:
-                turns.append((preset, body))  # type: ignore[arg-type]
-        else:
-            turns.append((default_preset, ln))
-    return turns
+    return [(p, body) for p, _, body in parse_dialogue_turns_detailed(text, default_preset)]
 
 
 def strip_voice_tags_for_display(text: str) -> str:
-    """Strip inline `[preset]` and `[emotion]` tags cleanly for on-screen subtitles."""
+    """Strip inline `[Speaker|preset]`, `[preset]`, and `[emotion]` tags cleanly for subtitles."""
     out_lines: list[str] = []
     for raw_ln in text.splitlines():
         ln = raw_ln.strip()
@@ -1070,7 +1097,7 @@ def strip_voice_tags_for_display(text: str) -> str:
             continue
         m = _PRESET_TURN_RE.match(ln)
         if m:
-            ln = m.group(2).strip()
+            ln = m.group("body").strip()
         ln = _EMOTION_TAG_RE.sub("", ln).strip()
         if ln:
             out_lines.append(ln)
@@ -1131,11 +1158,11 @@ async def synthesize_speech(
     (including multi-character `[preset] line` panels) across Gemini TTS, ElevenLabs,
     Qwen3-TTS 1.7B Voice Lock (Base ICL), Qwen3-TTS VoiceDesign, Kokoro-82M, and Edge-TTS.
     """
-    turns = parse_dialogue_turns(text, voice_preset)
+    turns = parse_dialogue_turns_detailed(text, voice_preset, default_speaker=speaker_name)
     if not turns:
         return None
     if len(turns) == 1:
-        turn_preset, turn_text = turns[0]
+        turn_preset, turn_speaker, turn_text = turns[0]
         return await _synthesize_single_turn(
             turn_text,
             turn_preset,
@@ -1143,16 +1170,16 @@ async def synthesize_speech(
             vfx=vfx,
             camera_move=camera_move,
             voice_engine=voice_engine,
-            speaker_name=speaker_name,
+            speaker_name=turn_speaker or speaker_name,
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     turn_files: list[Path] = []
     try:
-        for idx, (turn_preset, turn_text) in enumerate(turns):
+        for idx, (turn_preset, turn_speaker, turn_text) in enumerate(turns):
             # Keep per-turn intermediates lossless WAV so stitching has zero generation loss
             turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.wav")
-            turn_speaker = speaker_name if turn_preset == voice_preset else ""
+            resolved_speaker = turn_speaker or (speaker_name if turn_preset == voice_preset else "")
             res = await _synthesize_single_turn(
                 turn_text,
                 turn_preset,
@@ -1160,7 +1187,7 @@ async def synthesize_speech(
                 vfx=vfx,
                 camera_move=camera_move,
                 voice_engine=voice_engine,
-                speaker_name=turn_speaker,
+                speaker_name=resolved_speaker,
             )
             if res and res.exists():
                 turn_files.append(res)
@@ -1293,7 +1320,8 @@ async def _synthesize_single_turn(
         qwen_wav.unlink(missing_ok=True)
 
     # 2. Secondary: Local Kokoro-82M Neural Voice Acting (fast CPU fallback)
-    kokoro_voice = cfg["kokoro_battle_voice"] if mood == "battle" else cfg["kokoro_voice"]
+    # NEVER swap voice actor on battle/intense mood — keep exact same actor locked all episode!
+    kokoro_voice = cfg["kokoro_voice"]
     raw_wav = output_path.with_suffix(".kokoro.wav")
     if _KOKORO.available():
         ok = await asyncio.to_thread(

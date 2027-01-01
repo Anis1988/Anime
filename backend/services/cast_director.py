@@ -18,7 +18,7 @@ from services.voice_engine import (
     VOICE_MAP,
     _read_env_value,
     infer_character_voice,
-    parse_dialogue_turns,
+    parse_dialogue_turns_detailed,
     strip_voice_tags_for_display,
 )
 
@@ -238,33 +238,65 @@ def apply_voice_bible_to_shot(
     voice_bible: dict[str, VoicePresetId],
 ) -> bool:
     """
-    Enforce the Series Character Voice Bible on a shot, updating BOTH
-    `shot.voice_preset` AND any inline `[preset]` tags inside `shot.dialogue`
-    so a bound character never plays with an outdated inline tag.
+    Enforce the Series Character Voice Bible on a shot with ZERO exceptions:
+    - Single-speaker shots: forces `shot.voice_preset` AND strips/rewrites any
+      stale inline `[preset]` tags so the bound character's voice always wins.
+    - Multi-speaker `[Speaker|preset]` shots: updates EVERY named turn's preset
+      to its Voice Bible binding and keeps `shot.voice_preset` aligned with turn 1.
     Returns True if the shot was modified.
     """
-    bound = lookup_bound_voice(shot.speaker_name, voice_bible=voice_bible)
-    if not bound:
+    if not voice_bible:
         return False
 
     changed = False
-    if shot.voice_preset != bound:
-        shot.voice_preset = bound
+    bound_shot = lookup_bound_voice(shot.speaker_name, voice_bible=voice_bible)
+    if bound_shot and shot.voice_preset != bound_shot:
+        shot.voice_preset = bound_shot
         changed = True
 
-    # If the shot has inline [preset] tags (e.g. from earlier multi-bubble OCR/cast)
-    # and belongs to this single named speaker, rewrite/clean them so bound voice wins!
-    if shot.dialogue.strip():
-        turns = parse_dialogue_turns(shot.dialogue, bound)
-        unique_presets = {p for p, _ in turns}
-        if len(turns) == 1:
+    if not shot.dialogue.strip():
+        return changed
+
+    turns = parse_dialogue_turns_detailed(
+        shot.dialogue,
+        shot.voice_preset,
+        default_speaker=shot.speaker_name,
+    )
+    if not turns:
+        return changed
+
+    # Single named speaker on the shot: NO conflicting inline preset tags allowed!
+    if bound_shot:
+        distinct_named = {_norm_name(sp) for _, sp, _ in turns if sp.strip()}
+        if len(distinct_named) <= 1:
             clean_text = strip_voice_tags_for_display(shot.dialogue)
             if clean_text != shot.dialogue:
                 shot.dialogue = clean_text
                 changed = True
-        elif len(unique_presets) == 1 and next(iter(unique_presets)) != bound:
-            shot.dialogue = " ".join(t for _, t in turns)
-            changed = True
+            return changed
+
+    # Multi-speaker panel: enforce Voice Bible on every named turn
+    updated_turns: list[tuple[VoicePresetId, str, str]] = []
+    any_turn_changed = False
+    for preset, sp, body in turns:
+        bound_turn = lookup_bound_voice(sp, voice_bible=voice_bible)
+        if bound_turn and bound_turn != preset:
+            preset = bound_turn
+            any_turn_changed = True
+        updated_turns.append((preset, sp, body))
+
+    if any_turn_changed:
+        if len(updated_turns) == 1:
+            shot.voice_preset = updated_turns[0][0]
+            shot.dialogue = updated_turns[0][2]
+        else:
+            shot.voice_preset = updated_turns[0][0]
+            shot.dialogue = "\n".join(
+                f"[{sp}|{p}] {b}" if sp else f"[{p}] {b}"
+                for p, sp, b in updated_turns
+            )
+        changed = True
+
     return changed
 
 
@@ -330,7 +362,10 @@ def _consolidate_panel_turns(
         combined = " ".join(t[2] for t in merged)
         return primary_preset, primary_speaker, combined
 
-    script = "\n".join(f"[{preset}] {line}" for preset, _, line in merged)
+    script = "\n".join(
+        f"[{sp.strip()}|{preset}] {line}" if sp.strip() else f"[{preset}] {line}"
+        for preset, sp, line in merged
+    )
     return primary_preset, primary_speaker, script
 
 

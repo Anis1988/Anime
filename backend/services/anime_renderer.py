@@ -26,6 +26,7 @@ from models import (
     Shot,
     SubtitleStyle,
     VfxOverlay,
+    VoicePresetId,
 )
 from services.ocr_engine import strip_scene_headers_from_text
 from services.parallax_25d import split_foreground_background_25d
@@ -38,6 +39,7 @@ from services.voice_engine import (
     strip_voice_tags_for_display,
     synthesize_sync,
 )
+from services.voice_guardian import audit_and_enforce_episode_voices
 
 _AAC_ENCODER_CACHE: Optional[str] = None
 _HW_VIDEO_ENCODER_CACHE: Optional[bool] = None
@@ -1150,9 +1152,11 @@ def render_episode(
     work_dir: Path,
     output_dir: Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
 ) -> dict[str, Path]:
     """
     Full 2D Anime Episode Renderer:
+    0. Runs AI + Deterministic Voice Guardian to lock every character to their exact voice (zero exceptions).
     1. Synthesizes/loads cached lossless WAV voice audio per shot (parallel for cloud TTS).
     2. Renders styled 2D/2.5D anime shot clips in parallel with SHA-256 shot caching
        and Apple Silicon VideoToolbox hardware acceleration.
@@ -1166,13 +1170,22 @@ def render_episode(
     output_dir.mkdir(parents=True, exist_ok=True)
     SHOT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+    if progress_cb:
+        progress_cb(2, "Voice Guardian: verifying character voice bindings...")
+    audit_and_enforce_episode_voices(
+        episode,
+        voice_bible=voice_bible,
+        use_ai=True,
+        strict=True,
+    )
+
     target_w, target_h = get_target_dimensions(episode)
     fps = episode.fps
     total_shots = len(episode.shots)
     use_xfade = total_shots >= 2 and any(s.transition != "cut" for s in episode.shots[1:])
 
     if progress_cb:
-        progress_cb(5, "Synthesizing character dialogue voices...")
+        progress_cb(5, "Synthesizing locked character dialogue voices...")
 
     # Phase 1: Prepare voice tracks (cached lossless WAV), SFX, and exact shot durations
     # Run 3x parallel for cloud TTS engines (Gemini/ElevenLabs); keep local Qwen3 sequential

@@ -32,6 +32,7 @@ from services.cast_director import (
     auto_cast_panel_with_vision,
     lookup_bound_voice,
 )
+from services.voice_guardian import audit_and_enforce_episode_voices
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
 from services.sound_fx import SFX_CATALOG, generate_sfx_cue
@@ -178,6 +179,13 @@ def get_project() -> SeriesProject:
 
 @app.put("/api/project", response_model=SeriesProject)
 def update_project(payload: SeriesProject) -> SeriesProject:
+    for ep in payload.episodes:
+        audit_and_enforce_episode_voices(
+            ep,
+            voice_bible=payload.voice_bible,
+            use_ai=False,
+            strict=False,
+        )
     _save_project(payload)
     return payload
 
@@ -290,6 +298,12 @@ async def upload_panels(
             apply_voice_bible_to_shot(shot, project.voice_bible)
             ep.shots.append(shot)
 
+    audit_and_enforce_episode_voices(
+        ep,
+        voice_bible=project.voice_bible,
+        use_ai=True,
+        strict=True,
+    )
     _save_project(project)
     return ep
 
@@ -327,8 +341,29 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
         elif shot.speaker_name.strip():
             known_cast[shot.speaker_name.strip()] = shot.voice_preset
         apply_voice_bible_to_shot(shot, project.voice_bible)
+    audit_and_enforce_episode_voices(
+        ep,
+        voice_bible=project.voice_bible,
+        use_ai=True,
+        strict=True,
+    )
     _save_project(project)
     return ep
+
+
+@app.post("/api/episodes/{episode_id}/audit-voices")
+def audit_episode_voices(episode_id: str) -> dict[str, Any]:
+    """Run AI + deterministic Voice Guardian to verify and lock all character voices across an episode."""
+    project = _load_project()
+    ep = _find_episode(project, episode_id)
+    report = audit_and_enforce_episode_voices(
+        ep,
+        voice_bible=project.voice_bible,
+        use_ai=True,
+        strict=False,
+    )
+    _save_project(project)
+    return {"audit": report.to_dict(), "episode": ep}
 
 
 @app.post("/api/episodes/{episode_id}/shots/{shot_id}/ocr", response_model=Shot)
@@ -435,6 +470,12 @@ async def quick_generate_video(
             ep.shots.append(shot)
             shot_idx += 1
 
+    audit_and_enforce_episode_voices(
+        ep,
+        voice_bible=project.voice_bible,
+        use_ai=True,
+        strict=True,
+    )
     _save_project(project)
     prep_elapsed = max(0.0, time.time() - quick_started_at)
     render_job = start_render(ep.id, prep_elapsed_sec=prep_elapsed)
@@ -478,6 +519,15 @@ def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus
     ep = _find_episode(project, episode_id)
     if not ep.shots:
         raise HTTPException(status_code=400, detail="Add at least one manhwa panel first.")
+
+    # Zero-exception Voice Guardian pre-render lock (persisted before render starts)
+    audit_and_enforce_episode_voices(
+        ep,
+        voice_bible=project.voice_bible,
+        use_ai=True,
+        strict=True,
+    )
+    _save_project(project)
 
     job_id = uuid.uuid4().hex[:12]
     # Use wall-clock epoch time (time.time) so macOS sleep/App Nap never pauses the elapsed timer,
@@ -525,6 +575,7 @@ def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus
                 work_dir=job_work,
                 output_dir=RENDERS_DIR,
                 progress_cb=on_progress,
+                voice_bible=project.voice_bible,
             )
 
             thumb_path = RENDERS_DIR / f"episode_{ep.number:02d}_{ep.id[:6]}_thumb.jpg"
