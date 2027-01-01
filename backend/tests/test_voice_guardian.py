@@ -358,6 +358,94 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 self.assertEqual(body["audit"]["violations"], [])
                 self.assertIn("[Claire|female_mature]", body["episode"].shots[1].dialogue)
 
+    def test_character_aliases_merge_same_person_but_keep_shared_surname_relatives_separate(self) -> None:
+        """Julian == Mr. Kang == Julian Kang (same voice), while elderly Chairman Kang / Grandfather keeps mentor voice."""
+        ep = Episode(
+            id="ep_kang_family",
+            number=1,
+            title="The Chairman's Fury",
+            shots=[
+                _make_shot(
+                    "s1",
+                    "",
+                    "protagonist",
+                    "[Mr. Kang|male] The sign says you repair things everyone else gives up on, Hana.\n"
+                    "[Hana|female_lead] I fix broken clocks, Mr. Kang.",
+                ),
+                _make_shot(
+                    "s2",
+                    "Julian Kang",
+                    "male_calm",
+                    "Keep the name, Grandfather. You are about to need it more than I do.",
+                ),
+                _make_shot(
+                    "s3",
+                    "",
+                    "protagonist",
+                    "[Julian|protagonist] Keep the name, Grandfather.\n"
+                    "[Chairman Kang|mentor] Step onto that stage now or I strip you of the Kang name tonight!",
+                ),
+                _make_shot(
+                    "s4",
+                    "Grandfather",
+                    "mentor",
+                    "You bring this clockmaker into my gala?",
+                ),
+            ],
+        )
+        bible = {
+            "Julian": "protagonist",
+            "Chairman Kang": "mentor",
+            "Hana": "female_lead",
+        }
+        aliases = {
+            "Mr Kang": "Julian",
+            "Julian Kang": "Julian",
+            "Grandfather": "Chairman Kang",
+        }
+        report = voice_guardian.audit_and_enforce_episode_voices(
+            ep,
+            voice_bible=bible,
+            character_aliases=aliases,
+            use_ai=False,
+            strict=True,
+        )
+        self.assertTrue(report.passed, f"Unexpected violations: {report.violations}")
+
+        # Shot 1: Mr. Kang resolved to Julian|protagonist (NOT male), Hana stayed female_lead
+        turns_1 = voice_engine.parse_dialogue_turns_detailed(
+            ep.shots[0].dialogue, ep.shots[0].voice_preset, ep.shots[0].speaker_name
+        )
+        self.assertEqual([(p, sp) for p, sp, _ in turns_1], [("protagonist", "Julian"), ("female_lead", "Hana")])
+
+        # Shot 2: Julian Kang resolved to Julian|protagonist
+        self.assertEqual(ep.shots[1].speaker_name, "Julian")
+        self.assertEqual(ep.shots[1].voice_preset, "protagonist")
+
+        # Shot 3: Julian (protagonist) AND Chairman Kang (mentor) MUST stay 2 different people & voices!
+        turns_3 = voice_engine.parse_dialogue_turns_detailed(
+            ep.shots[2].dialogue, ep.shots[2].voice_preset, ep.shots[2].speaker_name
+        )
+        self.assertEqual(
+            [(p, sp) for p, sp, _ in turns_3],
+            [("protagonist", "Julian"), ("mentor", "Chairman Kang")],
+        )
+
+        # Shot 4: Grandfather resolved to Chairman Kang|mentor (NEVER Julian!)
+        self.assertEqual(ep.shots[3].speaker_name, "Chairman Kang")
+        self.assertEqual(ep.shots[3].voice_preset, "mentor")
+
+        # Even if an elderly mentor line was mistakenly labeled "Mr. Kang", the age-role guard
+        # refuses to collapse an elderly mentor into young protagonist Julian!
+        canon_elder = voice_guardian.canonicalize_speaker(
+            "Mr. Kang",
+            ["Julian", "Chairman Kang"],
+            character_aliases=aliases,
+            preset_hint="mentor",
+            effective_bible=bible,
+        )
+        self.assertNotEqual(canon_elder, "Julian")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

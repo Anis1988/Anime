@@ -118,10 +118,13 @@ export const App: React.FC = () => {
   const selectedShot =
     activeEpisode && selectedShotIndex >= 0 ? activeEpisode.shots[selectedShotIndex] : null;
 
-  const persistProject = async (updated: SeriesProject) => {
+  const persistProject = async (updated: SeriesProject, syncFromServer = false) => {
     setProject(updated);
     try {
-      await api.saveProject(updated);
+      const saved = await api.saveProject(updated);
+      if (syncFromServer) {
+        setProject(saved);
+      }
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to save project");
     }
@@ -317,31 +320,22 @@ function rewriteDialogueVoiceTags(
 
   const handleSaveVoiceBibleModal = (
     nextBible: Record<string, VoicePresetId>,
+    nextAliases: Record<string, string>,
     applyAllEpisodes: boolean
   ) => {
     if (!project) return;
-    let nextEpisodes = project.episodes;
     if (applyAllEpisodes) {
-      const lookup = new Map<string, VoicePresetId>();
-      for (const [name, preset] of Object.entries(nextBible)) {
-        lookup.set(name.trim().toLowerCase(), preset);
-      }
-      nextEpisodes = project.episodes.map((ep) => ({
-        ...ep,
-        shots: ep.shots.map((s) => {
-          const matched = lookup.get(s.speaker_name.trim().toLowerCase());
-          if (!matched) return s;
-          return {
-            ...s,
-            voice_preset: matched,
-            dialogue: rewriteDialogueVoiceTags(s.dialogue, matched),
-          };
-        }),
-      }));
       setHasUnsavedEdits(true);
       setStageMode("live");
     }
-    void persistProject({ ...project, voice_bible: nextBible, episodes: nextEpisodes });
+    void persistProject(
+      {
+        ...project,
+        voice_bible: nextBible,
+        character_aliases: nextAliases,
+      },
+      applyAllEpisodes
+    );
   };
 
   const handleAddEpisode = async () => {
@@ -971,6 +965,7 @@ function rewriteDialogueVoiceTags(
       {showVoiceBibleModal && (
         <VoiceBibleModal
           voiceBible={project.voice_bible ?? {}}
+          characterAliases={project.character_aliases ?? {}}
           voices={voices}
           onSave={handleSaveVoiceBibleModal}
           onClose={() => setShowVoiceBibleModal(false)}

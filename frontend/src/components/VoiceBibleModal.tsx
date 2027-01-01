@@ -4,37 +4,80 @@ import type { VoiceOption, VoicePresetId } from "../types";
 
 interface VoiceBibleModalProps {
   voiceBible: Record<string, VoicePresetId>;
+  characterAliases: Record<string, string>;
   voices: VoiceOption[];
-  onSave: (nextBible: Record<string, VoicePresetId>, applyAllEpisodes: boolean) => void;
+  onSave: (
+    nextBible: Record<string, VoicePresetId>,
+    nextAliases: Record<string, string>,
+    applyAllEpisodes: boolean
+  ) => void;
   onClose: () => void;
+}
+
+interface CharacterRow {
+  name: string;
+  preset: VoicePresetId;
+  aliasesText: string;
+}
+
+function buildInitialRows(
+  voiceBible: Record<string, VoicePresetId>,
+  characterAliases: Record<string, string>
+): CharacterRow[] {
+  const aliasMap = new Map<string, string[]>();
+  for (const [alias, target] of Object.entries(characterAliases)) {
+    const tKey = target.trim().toLowerCase();
+    if (!tKey || !alias.trim()) continue;
+    const list = aliasMap.get(tKey) ?? [];
+    list.push(alias.trim());
+    aliasMap.set(tKey, list);
+  }
+  return Object.entries(voiceBible).map(([name, preset]) => ({
+    name,
+    preset,
+    aliasesText: (aliasMap.get(name.trim().toLowerCase()) ?? []).join(", "),
+  }));
 }
 
 export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
   voiceBible,
+  characterAliases,
   voices,
   onSave,
   onClose,
 }) => {
-  const [entries, setEntries] = useState<[string, VoicePresetId][]>(
-    Object.entries(voiceBible)
+  const [rows, setRows] = useState<CharacterRow[]>(() =>
+    buildInitialRows(voiceBible, characterAliases)
   );
   const [newName, setNewName] = useState("");
   const [newVoice, setNewVoice] = useState<VoicePresetId>("protagonist");
+  const [newAliases, setNewAliases] = useState("");
 
   const handleAdd = () => {
     const clean = newName.trim();
     if (!clean) return;
-    const filtered = entries.filter(([k]) => k.toLowerCase() !== clean.toLowerCase());
-    setEntries([...filtered, [clean, newVoice]]);
+    const filtered = rows.filter((r) => r.name.toLowerCase() !== clean.toLowerCase());
+    setRows([...filtered, { name: clean, preset: newVoice, aliasesText: newAliases.trim() }]);
     setNewName("");
+    setNewAliases("");
   };
 
   const handleCommit = (applyAll: boolean) => {
-    const next: Record<string, VoicePresetId> = {};
-    for (const [k, v] of entries) {
-      if (k.trim()) next[k.trim()] = v;
+    const nextBible: Record<string, VoicePresetId> = {};
+    const nextAliases: Record<string, string> = {};
+    for (const row of rows) {
+      const cleanName = row.name.trim();
+      if (!cleanName) continue;
+      nextBible[cleanName] = row.preset;
+      const parts = row.aliasesText
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s.toLowerCase() !== cleanName.toLowerCase());
+      for (const alias of parts) {
+        nextAliases[alias] = cleanName;
+      }
     }
-    onSave(next, applyAll);
+    onSave(nextBible, nextAliases, applyAll);
     onClose();
   };
 
@@ -44,7 +87,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border bg-studio-surface shadow-2xl"
+        className="flex max-h-[84vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border bg-studio-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b px-4 py-3">
@@ -52,10 +95,11 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
             <BookMarked className="h-4 w-4 text-emerald-400" />
             <div>
               <h3 className="font-display text-sm font-bold text-studio-ink">
-                Series Character Voice Bible
+                Series Character Voice Bible &amp; Aliases
               </h3>
               <p className="text-[11px] text-studio-muted">
-                Recurring characters keep their exact voice automatically across Episode 1, 2, 3+.
+                Bind multiple names to one person (e.g. Julian &rarr; Mr Kang), while keeping
+                relatives with the same last name (e.g. Chairman Kang) on separate voices.
               </p>
             </div>
           </div>
@@ -69,76 +113,106 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
-          <div className="flex items-center gap-1.5">
+          <div className="space-y-1.5 rounded-lg border border-studio-border/80 bg-studio-canvas/60 p-2.5">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                placeholder="Character name (e.g. Julian, Chairman Kang)"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleAdd();
+                }}
+                className="min-w-0 flex-1 rounded-md border bg-studio-surface px-2.5 py-1.5 text-xs text-studio-ink"
+              />
+              <select
+                value={newVoice}
+                onChange={(e) => setNewVoice(e.target.value as VoicePresetId)}
+                className="w-44 rounded-md border bg-studio-surface px-2 py-1.5 text-xs text-studio-ink"
+              >
+                {voices.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleAdd}
+                className="flex items-center gap-1 rounded-md bg-studio-cobalt px-2.5 py-1.5 text-xs font-semibold text-white hover:brightness-110"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add
+              </button>
+            </div>
             <input
               type="text"
-              placeholder="Character name (e.g. Sung Jinwoo, Hana)"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Also known as / aliases (comma-separated, e.g. Mr Kang, Julian Kang)"
+              value={newAliases}
+              onChange={(e) => setNewAliases(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") handleAdd();
               }}
-              className="min-w-0 flex-1 rounded-md border bg-studio-canvas px-2.5 py-1.5 text-xs text-studio-ink"
+              className="w-full rounded-md border bg-studio-surface px-2.5 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/60"
             />
-            <select
-              value={newVoice}
-              onChange={(e) => setNewVoice(e.target.value as VoicePresetId)}
-              className="w-40 rounded-md border bg-studio-canvas px-2 py-1.5 text-xs text-studio-ink"
-            >
-              {voices.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={handleAdd}
-              className="flex items-center gap-1 rounded-md bg-studio-cobalt px-2.5 py-1.5 text-xs font-semibold text-white hover:brightness-110"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add
-            </button>
           </div>
 
-          {entries.length === 0 ? (
+          {rows.length === 0 ? (
             <div className="rounded-lg border border-dashed border-studio-border p-6 text-center text-xs text-studio-muted">
-              No characters saved yet. Add a character above or click <strong>Bible</strong> on any
-              panel in the inspector.
+              No characters saved yet. Add a character above or change any character&apos;s voice
+              in the inspector.
             </div>
           ) : (
-            <div className="space-y-1.5">
-              {entries.map(([name, preset], idx) => (
+            <div className="space-y-2">
+              {rows.map((row, idx) => (
                 <div
-                  key={`${name}-${idx}`}
-                  className="flex items-center gap-2 rounded-lg border bg-studio-canvas px-3 py-2"
+                  key={`${row.name}-${idx}`}
+                  className="space-y-1.5 rounded-lg border bg-studio-canvas px-3 py-2"
                 >
-                  <span className="min-w-0 flex-1 truncate text-xs font-semibold text-studio-ink">
-                    {name}
-                  </span>
-                  <select
-                    value={preset}
-                    onChange={(e) => {
-                      const copy = [...entries];
-                      copy[idx] = [name, e.target.value as VoicePresetId];
-                      setEntries(copy);
-                    }}
-                    className="w-44 rounded border bg-studio-surface px-2 py-1 text-xs text-studio-ink"
-                  >
-                    {voices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={() => setEntries(entries.filter((_, i) => i !== idx))}
-                    className="rounded p-1 text-studio-muted hover:text-red-400"
-                    title="Remove character"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-xs font-semibold text-studio-ink">
+                      {row.name}
+                    </span>
+                    <select
+                      value={row.preset}
+                      onChange={(e) => {
+                        const copy = [...rows];
+                        copy[idx] = { ...row, preset: e.target.value as VoicePresetId };
+                        setRows(copy);
+                      }}
+                      className="w-48 rounded border bg-studio-surface px-2 py-1 text-xs text-studio-ink"
+                    >
+                      {voices.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setRows(rows.filter((_, i) => i !== idx))}
+                      className="rounded p-1 text-studio-muted hover:text-red-400"
+                      title="Remove character"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-studio-muted">
+                      Aliases:
+                    </span>
+                    <input
+                      type="text"
+                      placeholder="Other names for this same person (e.g. Mr Kang, Julian Kang)..."
+                      value={row.aliasesText}
+                      onChange={(e) => {
+                        const copy = [...rows];
+                        copy[idx] = { ...row, aliasesText: e.target.value };
+                        setRows(copy);
+                      }}
+                      className="min-w-0 flex-1 rounded border border-studio-border/60 bg-studio-surface/70 px-2 py-0.5 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+                    />
+                  </div>
                 </div>
               ))}
             </div>

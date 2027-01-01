@@ -110,6 +110,7 @@ export interface SeriesProject {
   title: string;
   description: string;
   voice_bible?: Record<string, VoicePresetId>;
+  character_aliases?: Record<string, string>;
   episodes: Episode[];
 }
 

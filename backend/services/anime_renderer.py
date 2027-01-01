@@ -1153,6 +1153,7 @@ def render_episode(
     output_dir: Path,
     progress_cb: Optional[Callable[[int, str], None]] = None,
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> dict[str, Path]:
     """
     Full 2D Anime Episode Renderer:
@@ -1175,6 +1176,7 @@ def render_episode(
     audit_and_enforce_episode_voices(
         episode,
         voice_bible=voice_bible,
+        character_aliases=character_aliases,
         use_ai=True,
         strict=True,
     )

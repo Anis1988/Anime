@@ -130,8 +130,12 @@ def _find_episode(project: SeriesProject, episode_id: str) -> Episode:
 
 
 def _lookup_voice_bible(project: SeriesProject, speaker_name: str) -> VoicePresetId | None:
-    """Case-insensitive lookup in the series-wide character Voice Bible."""
-    return lookup_bound_voice(speaker_name, voice_bible=project.voice_bible)
+    """Case-insensitive + alias-aware lookup in the series-wide character Voice Bible."""
+    return lookup_bound_voice(
+        speaker_name,
+        voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
+    )
 
 
 def _collect_known_cast(project: SeriesProject) -> dict[str, VoicePresetId]:
@@ -183,6 +187,7 @@ def update_project(payload: SeriesProject) -> SeriesProject:
         audit_and_enforce_episode_voices(
             ep,
             voice_bible=payload.voice_bible,
+            character_aliases=payload.character_aliases,
             use_ai=False,
             strict=False,
         )
@@ -272,6 +277,7 @@ async def upload_panels(
                     filename_hint=raw_name,
                     voice_bible=project.voice_bible,
                     known_cast=known_cast,
+                    character_aliases=project.character_aliases,
                 )
                 if vision_cast:
                     inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -279,6 +285,8 @@ async def upload_panels(
                 speaker_name,
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
+                character_aliases=project.character_aliases,
+                preset_hint=inferred_voice,
             )
             if bound_voice:
                 inferred_voice = bound_voice
@@ -295,12 +303,13 @@ async def upload_panels(
                 voice_preset=inferred_voice,
                 dialogue=detected_dialogue,
             )
-            apply_voice_bible_to_shot(shot, project.voice_bible)
+            apply_voice_bible_to_shot(shot, project.voice_bible, project.character_aliases)
             ep.shots.append(shot)
 
     audit_and_enforce_episode_voices(
         ep,
         voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
         use_ai=True,
         strict=True,
     )
@@ -322,6 +331,7 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
             filename_hint=shot.image_filename,
             voice_bible=project.voice_bible,
             known_cast=known_cast,
+            character_aliases=project.character_aliases,
         )
         if vision_cast:
             shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -335,15 +345,18 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
             shot.speaker_name,
             voice_bible=project.voice_bible,
             known_cast=known_cast,
+            character_aliases=project.character_aliases,
+            preset_hint=shot.voice_preset,
         )
         if bound:
             shot.voice_preset = bound
         elif shot.speaker_name.strip():
             known_cast[shot.speaker_name.strip()] = shot.voice_preset
-        apply_voice_bible_to_shot(shot, project.voice_bible)
+        apply_voice_bible_to_shot(shot, project.voice_bible, project.character_aliases)
     audit_and_enforce_episode_voices(
         ep,
         voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
         use_ai=True,
         strict=True,
     )
@@ -359,6 +372,7 @@ def audit_episode_voices(episode_id: str) -> dict[str, Any]:
     report = audit_and_enforce_episode_voices(
         ep,
         voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
         use_ai=True,
         strict=False,
     )
@@ -381,6 +395,7 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                 filename_hint=shot.image_filename,
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
+                character_aliases=project.character_aliases,
             )
             if vision_cast:
                 shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -390,7 +405,7 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                     dialogue=shot.dialogue,
                     speaker_name=shot.speaker_name,
                 )
-            apply_voice_bible_to_shot(shot, project.voice_bible)
+            apply_voice_bible_to_shot(shot, project.voice_bible, project.character_aliases)
             _save_project(project)
             return shot
     raise HTTPException(status_code=404, detail="Shot not found")
@@ -443,6 +458,7 @@ async def quick_generate_video(
                 filename_hint=raw_name,
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
+                character_aliases=project.character_aliases,
             )
             if vision_cast:
                 inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -450,6 +466,8 @@ async def quick_generate_video(
                 speaker_name,
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
+                character_aliases=project.character_aliases,
+                preset_hint=inferred_voice,
             )
             if bound:
                 inferred_voice = bound
@@ -466,13 +484,14 @@ async def quick_generate_video(
                 voice_preset=inferred_voice,
                 dialogue=detected_dialogue,
             )
-            apply_voice_bible_to_shot(shot, project.voice_bible)
+            apply_voice_bible_to_shot(shot, project.voice_bible, project.character_aliases)
             ep.shots.append(shot)
             shot_idx += 1
 
     audit_and_enforce_episode_voices(
         ep,
         voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
         use_ai=True,
         strict=True,
     )
@@ -524,6 +543,7 @@ def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus
     audit_and_enforce_episode_voices(
         ep,
         voice_bible=project.voice_bible,
+        character_aliases=project.character_aliases,
         use_ai=True,
         strict=True,
     )
@@ -576,6 +596,7 @@ def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus
                 output_dir=RENDERS_DIR,
                 progress_cb=on_progress,
                 voice_bible=project.voice_bible,
+                character_aliases=project.character_aliases,
             )
 
             thumb_path = RENDERS_DIR / f"episode_{ep.number:02d}_{ep.id[:6]}_thumb.jpg"
@@ -715,6 +736,7 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             filename_hint=p_path.name,
             voice_bible=project.voice_bible,
             known_cast=known_cast,
+            character_aliases=project.character_aliases,
         )
         if vision_cast:
             inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -722,6 +744,8 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             speaker_name,
             voice_bible=project.voice_bible,
             known_cast=known_cast,
+            character_aliases=project.character_aliases,
+            preset_hint=inferred_voice,
         )
         if bound_voice:
             inferred_voice = bound_voice
@@ -737,7 +761,7 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             voice_preset=inferred_voice,
             dialogue=detected_dialogue,
         )
-        apply_voice_bible_to_shot(shot, project.voice_bible)
+        apply_voice_bible_to_shot(shot, project.voice_bible, project.character_aliases)
         new_shots.append(shot)
 
     ep.shots[shot_idx : shot_idx + 1] = new_shots

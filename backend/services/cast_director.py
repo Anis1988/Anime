@@ -91,6 +91,7 @@ def _call_ollama_vision_cast(
     filename_hint: str,
     voice_bible: Optional[dict[str, VoicePresetId]],
     known_cast: Optional[dict[str, VoicePresetId]],
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """Run 100% local Vision casting via Ollama (zero API keys, auto-unloads after 2m)."""
     model_name = discover_ollama_vision_model()
@@ -155,7 +156,12 @@ def _call_ollama_vision_cast(
     if not turns:
         return None
 
-    return _consolidate_panel_turns(turns, voice_bible=voice_bible, known_cast=known_cast)
+    return _consolidate_panel_turns(
+        turns,
+        voice_bible=voice_bible,
+        known_cast=known_cast,
+        character_aliases=character_aliases,
+    )
 
 _CAST_PROMPT = """You are an expert anime dubbing voice-casting director analyzing a manga/manhwa panel image.
 
@@ -164,8 +170,9 @@ Look carefully at EVERY speech bubble in the image, trace each bubble's tail to 
 Rules:
 1. IGNORE non-spoken banners (like "CHAPTER 1 — SCENE 1") and rectangular narrator/caption boxes. Read ONLY character speech bubbles in natural reading order (top-to-bottom, left-to-right).
 2. CRITICAL SAME-CHARACTER RULE: If 2 or more speech bubbles point to the SAME character (or are chained/connected bubbles belonging to the same speaker, or only 1 character is visibly speaking in the panel), they MUST use the EXACT SAME `speaker_name` and the EXACT SAME `voice_preset`. NEVER assign two different voices to the same person!
-3. CONSISTENCY RULE: If a Series Character Voice Bible or Known Cast list is provided below, ALWAYS reuse the exact `speaker_name` and `voice_preset` for any matching character so they keep the exact same voice across the entire manhwa.
-4. For each spoken bubble, pick the EXACT best voice_preset from this list:
+3. CONSISTENCY & ALIAS RULE: If a Series Character Voice Bible, Known Cast, or Character Aliases list is provided below, ALWAYS reuse the exact canonical `speaker_name` and `voice_preset` for any matching character (e.g. if 'Mr Kang' is an alias of 'Julian', output 'Julian').
+4. SHARED LAST NAME / AGE DISAMBIGUATION RULE: Two DIFFERENT characters can share the same last name (for example, a young black-haired man 'Julian' / 'Mr. Kang' vs. an elderly white-haired 'Chairman Kang' / 'Grandfather'). ALWAYS judge by VISUAL AGE, HAIR, AND ROLE — NEVER give an elderly man (`mentor`) the same `speaker_name` or `voice_preset` as a young man (`protagonist`), even if they share a surname!
+5. For each spoken bubble, pick the EXACT best voice_preset from this list:
    - "female" (adult woman)
    - "female_lead" (main young heroine / female mage / female warrior)
    - "female_mature" (mature woman / queen / noblewoman)
@@ -180,8 +187,8 @@ Rules:
    - "little_girl" (young girl / child female)
    - "little_boy" (young boy / child male)
    - "sidekick" (energetic teenage companion)
-5. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
-6. Return ONLY valid JSON in this exact format:
+6. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
+7. Return ONLY valid JSON in this exact format:
 {
   "turns": [
     {"voice_preset": "mentor", "speaker_name": "Torin", "text": "Exact spoken line here."}
@@ -208,20 +215,62 @@ def _extract_json_object(raw: str) -> Optional[dict]:
     return None
 
 
+_ELDER_TITLES = {"chairman", "grandfather", "grandpa", "elder", "old", "patriarch", "grandmaster"}
+_YOUNG_MALE_PRESETS = {"protagonist", "male", "male_deep", "male_calm", "rival", "sidekick", "little_boy"}
+
+
 def _norm_name(name: str) -> str:
-    return re.sub(r"\s+", " ", name.strip()).lower()
+    cleaned = re.sub(r"[^a-z0-9\s]+", "", name.strip().lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def resolve_alias_name(
+    speaker_name: str,
+    character_aliases: Optional[dict[str, str]] = None,
+    preset_hint: Optional[str] = None,
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+) -> str:
+    """Resolve an alias (e.g. 'Mr. Kang' -> 'Julian') while protecting elderly vs young relatives."""
+    raw = speaker_name.strip()
+    key = _norm_name(raw)
+    if not key or not character_aliases:
+        return raw
+    for alias_raw, target_raw in character_aliases.items():
+        if _norm_name(alias_raw) == key:
+            target = target_raw.strip()
+            if not target:
+                continue
+            target_preset = None
+            if voice_bible:
+                for bk, bv in voice_bible.items():
+                    if _norm_name(bk) == _norm_name(target):
+                        target_preset = bv
+                        break
+            is_elder = (preset_hint == "mentor") or bool(set(key.split()) & _ELDER_TITLES)
+            if is_elder and target_preset in _YOUNG_MALE_PRESETS:
+                return raw
+            return target
+    return raw
 
 
 def lookup_bound_voice(
     speaker_name: str,
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
     known_cast: Optional[dict[str, VoicePresetId]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
+    preset_hint: Optional[str] = None,
 ) -> Optional[VoicePresetId]:
     """
-    Look up a character's bound voice preset (case-insensitive).
+    Look up a character's bound voice preset (case-insensitive + alias-aware).
     Series Voice Bible always takes priority over auto-discovered `known_cast`.
     """
-    key = _norm_name(speaker_name)
+    resolved_name = resolve_alias_name(
+        speaker_name,
+        character_aliases=character_aliases,
+        preset_hint=preset_hint,
+        voice_bible=voice_bible,
+    )
+    key = _norm_name(resolved_name)
     if not key:
         return None
     for table in (voice_bible, known_cast):
@@ -236,12 +285,13 @@ def lookup_bound_voice(
 def apply_voice_bible_to_shot(
     shot: Shot,
     voice_bible: dict[str, VoicePresetId],
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> bool:
     """
     Enforce the Series Character Voice Bible on a shot with ZERO exceptions:
-    - Single-speaker shots: forces `shot.voice_preset` AND strips/rewrites any
-      stale inline `[preset]` tags so the bound character's voice always wins.
-    - Multi-speaker `[Speaker|preset]` shots: updates EVERY named turn's preset
+    - Single-speaker shots: resolves aliases, forces `shot.voice_preset`, AND strips/rewrites
+      any stale inline `[preset]` tags so the bound character's voice always wins.
+    - Multi-speaker `[Speaker|preset]` shots: updates EVERY named turn's speaker & preset
       to its Voice Bible binding and keeps `shot.voice_preset` aligned with turn 1.
     Returns True if the shot was modified.
     """
@@ -249,7 +299,23 @@ def apply_voice_bible_to_shot(
         return False
 
     changed = False
-    bound_shot = lookup_bound_voice(shot.speaker_name, voice_bible=voice_bible)
+    if shot.speaker_name.strip():
+        resolved_sp = resolve_alias_name(
+            shot.speaker_name,
+            character_aliases=character_aliases,
+            preset_hint=shot.voice_preset,
+            voice_bible=voice_bible,
+        )
+        if resolved_sp != shot.speaker_name:
+            shot.speaker_name = resolved_sp
+            changed = True
+
+    bound_shot = lookup_bound_voice(
+        shot.speaker_name,
+        voice_bible=voice_bible,
+        character_aliases=character_aliases,
+        preset_hint=shot.voice_preset,
+    )
     if bound_shot and shot.voice_preset != bound_shot:
         shot.voice_preset = bound_shot
         changed = True
@@ -267,7 +333,18 @@ def apply_voice_bible_to_shot(
 
     # Single named speaker on the shot: NO conflicting inline preset tags allowed!
     if bound_shot:
-        distinct_named = {_norm_name(sp) for _, sp, _ in turns if sp.strip()}
+        distinct_named = {
+            _norm_name(
+                resolve_alias_name(
+                    sp,
+                    character_aliases=character_aliases,
+                    preset_hint=p,
+                    voice_bible=voice_bible,
+                )
+            )
+            for p, sp, _ in turns
+            if sp.strip()
+        }
         if len(distinct_named) <= 1:
             clean_text = strip_voice_tags_for_display(shot.dialogue)
             if clean_text != shot.dialogue:
@@ -275,11 +352,29 @@ def apply_voice_bible_to_shot(
                 changed = True
             return changed
 
-    # Multi-speaker panel: enforce Voice Bible on every named turn
+    # Multi-speaker panel: enforce Voice Bible & aliases on every named turn
     updated_turns: list[tuple[VoicePresetId, str, str]] = []
     any_turn_changed = False
     for preset, sp, body in turns:
-        bound_turn = lookup_bound_voice(sp, voice_bible=voice_bible)
+        resolved_turn_sp = (
+            resolve_alias_name(
+                sp,
+                character_aliases=character_aliases,
+                preset_hint=preset,
+                voice_bible=voice_bible,
+            )
+            if sp.strip()
+            else ""
+        )
+        if resolved_turn_sp != sp:
+            sp = resolved_turn_sp
+            any_turn_changed = True
+        bound_turn = lookup_bound_voice(
+            sp,
+            voice_bible=voice_bible,
+            character_aliases=character_aliases,
+            preset_hint=preset,
+        )
         if bound_turn and bound_turn != preset:
             preset = bound_turn
             any_turn_changed = True
@@ -304,34 +399,45 @@ def _consolidate_panel_turns(
     raw_turns: list[tuple[VoicePresetId, str, str]],
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
     known_cast: Optional[dict[str, VoicePresetId]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> tuple[VoicePresetId, str, str]:
     """
     Deterministic post-processor guaranteeing:
-    1. Any character present in `voice_bible` (or `known_cast`) ALWAYS uses their bound voice.
-    2. Multiple bubbles pointing to the SAME character (same `speaker_name`) are forced to
+    1. Any character alias (e.g. 'Mr. Kang' -> 'Julian') resolves to its canonical person
+       while NEVER collapsing an elderly relative ('mentor') into a young relative ('protagonist').
+    2. Any character present in `voice_bible` (or `known_cast`) ALWAYS uses their bound voice.
+    3. Multiple bubbles pointing to the SAME character (same `speaker_name`) are forced to
        ONE single voice preset and merged into one continuous turn.
-    3. When a panel has only 1 speaking character, returns clean untagged dialogue so
+    4. When a panel has only 1 speaking character, returns clean untagged dialogue so
        later voice edits never fight hidden `[preset]` tags.
     """
-    # Pass 1: Resolve Voice Bible / Known Cast and enforce 1 voice per speaker_name
     speaker_to_preset: dict[str, VoicePresetId] = {}
     resolved: list[tuple[VoicePresetId, str, str]] = []
 
     for preset, speaker, line in raw_turns:
+        speaker = resolve_alias_name(
+            speaker,
+            character_aliases=character_aliases,
+            preset_hint=preset,
+            voice_bible=voice_bible,
+        )
         norm_sp = _norm_name(speaker)
-        bound = lookup_bound_voice(speaker, voice_bible=voice_bible, known_cast=known_cast)
+        bound = lookup_bound_voice(
+            speaker,
+            voice_bible=voice_bible,
+            known_cast=known_cast,
+            character_aliases=character_aliases,
+            preset_hint=preset,
+        )
         if bound:
             preset = bound
         elif norm_sp and norm_sp in speaker_to_preset:
-            # Same character speaking a second bubble in this panel -> keep exact same voice!
             preset = speaker_to_preset[norm_sp]
 
         if norm_sp and norm_sp not in speaker_to_preset:
             speaker_to_preset[norm_sp] = preset
         resolved.append((preset, speaker, line))
 
-    # Pass 2: Merge consecutive turns from the same speaker (or identical voice preset)
-    # so 2 bubbles pointing to the same character become ONE unified spoken line!
     merged: list[tuple[VoicePresetId, str, str]] = []
     for preset, speaker, line in resolved:
         norm_sp = _norm_name(speaker)
@@ -375,17 +481,17 @@ def auto_cast_panel_with_vision(
     filename_hint: str = "",
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
     known_cast: Optional[dict[str, VoicePresetId]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """
-    Use Gemini Vision (via GEMINI_API_KEY in backend/.env) to inspect a manga panel,
+    Use local Ollama Vision (or optional Gemini Vision) to inspect a manga panel,
     identify every speaking character's gender/age/archetype from the artwork + bubble
-    tails, honor the Series Voice Bible & known cast, and return
+    tails, honor the Series Voice Bible, Character Aliases & known cast, and return
     (primary_voice_preset, primary_speaker_name, formatted_script).
     """
     if not panel_path.exists():
         return None
 
-    # Downscale large 4K panels to <=1280px JPEG in memory so Vision responds fast
     try:
         with Image.open(panel_path) as im:
             im = im.convert("RGB")
@@ -408,6 +514,11 @@ def auto_cast_panel_with_vision(
         extra_notes.append(
             f"Series Character Voice Bible (MUST reuse these exact character names and voice_presets): {{{bible_lines}}}"
         )
+    if character_aliases:
+        alias_lines = ", ".join(f'"{k}" -> "{v}"' for k, v in character_aliases.items())
+        extra_notes.append(
+            f"Character Aliases (multiple names for the SAME person; output the canonical right-hand name): {{{alias_lines}}}"
+        )
     if known_cast:
         cast_lines = ", ".join(f'"{k}": "{v}"' for k, v in known_cast.items())
         extra_notes.append(
@@ -426,6 +537,7 @@ def auto_cast_panel_with_vision(
         filename_hint=filename_hint,
         voice_bible=voice_bible,
         known_cast=known_cast,
+        character_aliases=character_aliases,
     )
     if local_cast is not None:
         return local_cast
@@ -506,6 +618,7 @@ def auto_cast_panel_with_vision(
             turns,
             voice_bible=voice_bible,
             known_cast=known_cast,
+            character_aliases=character_aliases,
         )
 
     return None
