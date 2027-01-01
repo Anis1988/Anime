@@ -33,19 +33,17 @@ def _make_shot(
 
 
 class VoiceGuardianEndToEndTests(unittest.TestCase):
-    def test_real_saved_episode_fixes_claire_drift_on_shot_25(self) -> None:
-        """Verify our real saved Episode 1 catches and fixes Claire's wrong [female_lead] tag on shot 25."""
+    def test_real_saved_episode_audits_with_zero_violations(self) -> None:
+        """Verify our real saved Episode 1 audits cleanly with 0 Voice Bible violations."""
         projects_file = BACKEND_ROOT / "storage" / "projects.json"
         if not projects_file.exists():
             self.skipTest("projects.json not present")
 
         raw = json.loads(projects_file.read_text(encoding="utf-8"))
         project = SeriesProject.model_validate(raw)
+        if not project.episodes:
+            self.skipTest("No episodes in projects.json")
         ep = project.episodes[0]
-
-        shot_25 = next((s for s in ep.shots if s.id == "3ff298537c"), None)
-        self.assertIsNotNone(shot_25)
-        assert shot_25 is not None
 
         report = voice_guardian.audit_and_enforce_episode_voices(
             ep,
@@ -56,18 +54,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
         self.assertTrue(report.passed, f"Unexpected violations: {report.violations}")
         self.assertEqual(report.violations, [])
 
-        # Shot 25 turn 1 ("Take care of him, Hana.") MUST be locked to Claire|female_mature!
-        turns_25 = voice_engine.parse_dialogue_turns_detailed(
-            shot_25.dialogue,
-            shot_25.voice_preset,
-            default_speaker=shot_25.speaker_name,
-        )
-        self.assertEqual(len(turns_25), 2)
-        self.assertEqual(turns_25[0][1], "Claire")
-        self.assertEqual(turns_25[0][0], "female_mature")
-        self.assertEqual(turns_25[1][0], "protagonist")
-
-        # Every single named turn across all 30 shots MUST match voice_bible with zero exceptions
+        # Every single named turn across all shots MUST match voice_bible with zero exceptions
         for s in ep.shots:
             if not s.dialogue.strip():
                 continue
@@ -80,6 +67,71 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                         project.voice_bible[sp],
                         f"Character {sp} drifted to {preset} instead of {project.voice_bible[sp]}",
                     )
+
+    def test_reply_addressee_fixes_swapped_hana_claire_exchange(self) -> None:
+        """When Turn 1 replies 'lost you, Hana' to Turn 0 mis-tagged as Claire, Guardian fixes Turn 0 to Hana."""
+        ep = Episode(
+            id="ep_reply_fix",
+            number=1,
+            title="Reply Fix Test",
+            shots=[
+                _make_shot(
+                    "s10",
+                    "",
+                    "female_mature",
+                    "[Claire|female_mature] Seven years, Julian. What did you expect?\n"
+                    "[Julian|protagonist] My future stopped the night I lost you, Hana.",
+                ),
+                _make_shot(
+                    "s25",
+                    "",
+                    "female_lead",
+                    "[female_lead] Take care of him, Hana.\n"
+                    "[protagonist] Thank you, Claire.",
+                ),
+            ],
+        )
+        bible = {"Claire": "female_mature", "Hana": "female_lead", "Julian": "protagonist"}
+        report = voice_guardian.audit_and_enforce_episode_voices(
+            ep, voice_bible=bible, use_ai=False, strict=True
+        )
+        self.assertTrue(report.passed, f"Unexpected violations: {report.violations}")
+
+        turns_10 = voice_engine.parse_dialogue_turns_detailed(
+            ep.shots[0].dialogue, ep.shots[0].voice_preset, ep.shots[0].speaker_name
+        )
+        self.assertEqual([(p, sp) for p, sp, _ in turns_10], [("female_lead", "Hana"), ("protagonist", "Julian")])
+
+        turns_25 = voice_engine.parse_dialogue_turns_detailed(
+            ep.shots[1].dialogue, ep.shots[1].voice_preset, ep.shots[1].speaker_name
+        )
+        self.assertEqual(turns_25[0][1], "Claire")
+        self.assertEqual(turns_25[0][0], "female_mature")
+
+    def test_qwen3_voice_anchor_is_shared_across_aliases_for_same_preset(self) -> None:
+        """Aliases like Julian, Mr Kang, and unnamed protagonist MUST share ONE master preset_protagonist.wav anchor."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            anchor_dir = tmp_dir / "anchors"
+            anchor_dir.mkdir(parents=True, exist_ok=True)
+
+            def fake_design(text: str, instruct: str, out_wav: Path, **_: object) -> bool:
+                out_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+                return True
+
+            with (
+                patch.object(voice_engine, "VOICE_ANCHOR_DIR", anchor_dir),
+                patch.object(voice_engine._QWEN3, "available", return_value=True),
+                patch.object(voice_engine._QWEN3, "synthesize", side_effect=fake_design) as mock_design,
+            ):
+                p1, _ = voice_engine._ensure_voice_anchor("protagonist", "Julian")
+                p2, _ = voice_engine._ensure_voice_anchor("protagonist", "Mr Kang")
+                p3, _ = voice_engine._ensure_voice_anchor("protagonist", "")
+                self.assertEqual(p1, p2)
+                self.assertEqual(p2, p3)
+                self.assertEqual(p1.name, "preset_protagonist.wav")
+                # VoiceDesign must only be called ONCE for the master preset anchor!
+                self.assertEqual(mock_design.call_count, 1)
 
     def test_voice_bible_rebind_propagates_everywhere(self) -> None:
         """Rebinding a character in voice_bible updates single-speaker, emotion-suffixed, and multi-speaker shots."""

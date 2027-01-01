@@ -30,7 +30,7 @@ KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
 VOICE_CACHE_DIR = BACKEND_ROOT / "storage" / "voice_cache"
-VOICE_CACHE_VERSION = "v3_voice_lock"
+VOICE_CACHE_VERSION = "v4_preset_anchor_lock"
 
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
@@ -382,12 +382,12 @@ def _ensure_voice_anchor(
     speaker_name: str = "",
 ) -> Optional[tuple[Path, str]]:
     """
-    Return a persistent 3-5 second master reference clip `(wav_path, ref_text)` for
-    a character/preset so Qwen3-TTS Base ICL cloning locks their exact vocal identity
-    across the entire manhwa with zero timbre drift.
+    Return ONE persistent 3-5 second master reference clip `(wav_path, ref_text)` per
+    `voice_preset` so every line assigned to that preset (regardless of alias like
+    'Julian' vs 'Mr Kang' vs unnamed) clones from the EXACT same vocal anchor with
+    zero timbre drift across the entire manhwa.
     """
-    clean_sp = _canonical_anchor_speaker(speaker_name)
-    slug = f"char_{clean_sp}_{voice_preset}" if clean_sp else f"preset_{voice_preset}"
+    slug = f"preset_{voice_preset}"
     VOICE_ANCHOR_DIR.mkdir(parents=True, exist_ok=True)
     anchor_wav = VOICE_ANCHOR_DIR / f"{slug}.wav"
     anchor_meta = VOICE_ANCHOR_DIR / f"{slug}.json"
@@ -1218,9 +1218,8 @@ async def _synthesize_single_turn(
     # Persistent lossless WAV voice cache: skips TTS & saves API credits on unchanged panels
     VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     lock_tag = "lock" if (voice_engine == "local" and _QWEN3_BASE.available()) else "std"
-    norm_sp = speaker_name.strip().lower()
     cache_key = hashlib.sha256(
-        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{norm_sp}|{mood}|{spoken_text}".encode("utf-8")
+        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{mood}|{spoken_text}".encode("utf-8")
     ).hexdigest()[:24]
     cache_wav = VOICE_CACHE_DIR / f"{cache_key}.wav"
     if cache_wav.exists() and cache_wav.stat().st_size > 4096:
@@ -1295,7 +1294,7 @@ async def _synthesize_single_turn(
                 ref_wav,
                 ref_text,
                 qwen_wav,
-                0.82 if mood in ("battle", "monster") else 0.74,
+                0.68 if mood in ("battle", "monster") else 0.62,
             )
             if ok:
                 done = _finalize_cached(qwen_wav)

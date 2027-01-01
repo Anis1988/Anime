@@ -149,36 +149,51 @@ export const App: React.FC = () => {
   };
 
 const PRESET_TAG_LINE_RE =
-  /^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
+  /^\s*\[(?:([^\]|]+?)\s*\|\s*)?(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
+
+function formatTurnLine(speaker: string, preset: VoicePresetId, text: string): string {
+  return speaker.trim() ? `[${speaker.trim()}|${preset}] ${text}` : `[${preset}] ${text}`;
+}
 
 function rewriteDialogueVoiceTags(
   dialogue: string,
   newPreset: VoicePresetId,
-  onlyReplacePreset?: VoicePresetId
+  onlyReplacePreset?: VoicePresetId,
+  onlyMatchSpeaker?: string
 ): string {
   const rawLines = dialogue.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (rawLines.length === 0) return dialogue;
   const hasAnyTag = rawLines.some((l) => PRESET_TAG_LINE_RE.test(l));
   if (!hasAnyTag) return dialogue;
 
+  const targetSpLower = (onlyMatchSpeaker ?? "").trim().toLowerCase();
+
   const mapped = rawLines.map((ln) => {
     const m = ln.match(PRESET_TAG_LINE_RE);
     if (!m) {
-      return { preset: newPreset, text: ln.trim() };
+      return { speaker: "", preset: newPreset, text: ln.trim() };
     }
-    const cur = m[1].toLowerCase() as VoicePresetId;
-    const text = m[2].trim();
+    const speaker = (m[1] ?? "").trim();
+    const cur = m[2].toLowerCase() as VoicePresetId;
+    const text = m[3].trim();
+    if (targetSpLower) {
+      if (speaker.toLowerCase() === targetSpLower) {
+        return { speaker, preset: newPreset, text };
+      }
+      return { speaker, preset: cur, text };
+    }
     if (!onlyReplacePreset || cur === onlyReplacePreset) {
-      return { preset: newPreset, text };
+      return { speaker, preset: newPreset, text };
     }
-    return { preset: cur, text };
+    return { speaker, preset: cur, text };
   });
 
   const uniquePresets = new Set(mapped.map((t) => t.preset));
-  if (uniquePresets.size === 1) {
+  const uniqueSpeakers = new Set(mapped.map((t) => t.speaker.toLowerCase()).filter(Boolean));
+  if (uniquePresets.size === 1 && uniqueSpeakers.size <= 1) {
     return mapped.map((t) => t.text).join(" ").trim();
   }
-  return mapped.map((t) => `[${t.preset}] ${t.text}`).join("\n");
+  return mapped.map((t) => formatTurnLine(t.speaker, t.preset, t.text)).join("\n");
 }
 
 
@@ -194,9 +209,9 @@ function rewriteDialogueVoiceTags(
     const cleanName = characterName.trim();
     const cleanLower = cleanName.toLowerCase();
 
-    // 1. Update Series Voice Bible atomically when binding a named character
+    // 1. Update Series Voice Bible atomically when binding any named character
     const nextBible: Record<string, VoicePresetId> = { ...(project.voice_bible ?? {}) };
-    if (turnIdx === 0 && cleanName) {
+    if (cleanName) {
       for (const k of Object.keys(nextBible)) {
         if (k.trim().toLowerCase() === cleanLower) delete nextBible[k];
       }
@@ -218,19 +233,29 @@ function rewriteDialogueVoiceTags(
           const turns = rawLines.map((ln) => {
             const m = ln.match(PRESET_TAG_LINE_RE);
             return m
-              ? { preset: m[1].toLowerCase() as VoicePresetId, text: m[2].trim() }
-              : { preset: s.voice_preset, text: ln.trim() };
+              ? {
+                  speaker: (m[1] ?? "").trim(),
+                  preset: m[2].toLowerCase() as VoicePresetId,
+                  text: m[3].trim(),
+                }
+              : { speaker: s.speaker_name.trim(), preset: s.voice_preset, text: ln.trim() };
           });
           const mapped = turns.map((t, i) => {
             if (i === turnIdx) return { ...t, preset: newPreset };
-            if (syncAcrossManhwa && t.preset === oldPreset) return { ...t, preset: newPreset };
+            if (syncAcrossManhwa && cleanLower && t.speaker.toLowerCase() === cleanLower) {
+              return { ...t, preset: newPreset };
+            }
+            if (syncAcrossManhwa && !cleanLower && t.preset === oldPreset) {
+              return { ...t, preset: newPreset };
+            }
             return t;
           });
           const uniquePresets = new Set(mapped.map((t) => t.preset));
+          const uniqueSpeakers = new Set(mapped.map((t) => t.speaker.toLowerCase()).filter(Boolean));
           const nextDialogue =
-            uniquePresets.size === 1
+            uniquePresets.size === 1 && uniqueSpeakers.size <= 1
               ? mapped.map((t) => t.text).join(" ").trim()
-              : mapped.map((t) => `[${t.preset}] ${t.text}`).join("\n");
+              : mapped.map((t) => formatTurnLine(t.speaker, t.preset, t.text)).join("\n");
           return {
             ...s,
             voice_preset: mapped[0]?.preset ?? newPreset,
@@ -240,7 +265,7 @@ function rewriteDialogueVoiceTags(
 
         if (!syncAcrossManhwa) return s;
 
-        // If a character name is set, match EVERY panel across ALL episodes with that character name
+        // If a character name is set, match EVERY single-speaker AND multi-speaker panel with that character
         if (cleanName) {
           if (s.speaker_name.trim().toLowerCase() === cleanLower) {
             updatedCount += 1;
@@ -250,21 +275,31 @@ function rewriteDialogueVoiceTags(
               dialogue: rewriteDialogueVoiceTags(s.dialogue, newPreset),
             };
           }
+          const nextDlg = rewriteDialogueVoiceTags(s.dialogue, newPreset, undefined, cleanName);
+          if (nextDlg !== s.dialogue) {
+            updatedCount += 1;
+            const firstMatch = nextDlg.match(PRESET_TAG_LINE_RE);
+            return {
+              ...s,
+              voice_preset: firstMatch
+                ? (firstMatch[2].toLowerCase() as VoicePresetId)
+                : s.voice_preset,
+              dialogue: nextDlg,
+            };
+          }
           return s;
         }
 
         // Unnamed speaker fallback: sync unnamed shots across the manhwa that used oldPreset
         if (!s.speaker_name.trim()) {
-          const hasInlineOld =
-            s.dialogue.toLowerCase().includes(`[${oldPreset.toLowerCase()}]`);
-          if (s.voice_preset === oldPreset || hasInlineOld) {
+          const nextDlg = rewriteDialogueVoiceTags(s.dialogue, newPreset, oldPreset);
+          if (s.voice_preset === oldPreset || nextDlg !== s.dialogue) {
             updatedCount += 1;
-            const nextDlg = rewriteDialogueVoiceTags(s.dialogue, newPreset, oldPreset);
             const firstMatch = nextDlg.match(PRESET_TAG_LINE_RE);
             return {
               ...s,
               voice_preset: firstMatch
-                ? (firstMatch[1].toLowerCase() as VoicePresetId)
+                ? (firstMatch[2].toLowerCase() as VoicePresetId)
                 : newPreset,
               dialogue: nextDlg,
             };

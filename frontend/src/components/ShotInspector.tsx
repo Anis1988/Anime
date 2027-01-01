@@ -45,42 +45,61 @@ interface ShotInspectorProps {
 }
 
 interface DialogueTurn {
+  speaker: string;
   preset: VoicePresetId;
   text: string;
 }
 
 const PRESET_LINE_RE =
-  /^\s*\[(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
+  /^\s*\[(?:([^\]|]+)\|)?(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
 
-function parseTurns(dialogue: string, fallbackPreset: VoicePresetId): DialogueTurn[] {
+function parseTurns(
+  dialogue: string,
+  fallbackPreset: VoicePresetId,
+  fallbackSpeaker = ""
+): DialogueTurn[] {
   const rawLines = dialogue.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (rawLines.length === 0) {
-    return [{ preset: fallbackPreset, text: "" }];
+    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, text: "" }];
   }
   const hasAnyTag = rawLines.some((l) => PRESET_LINE_RE.test(l));
   if (!hasAnyTag) {
-    return [{ preset: fallbackPreset, text: dialogue }];
+    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, text: dialogue }];
   }
   return rawLines.map((ln) => {
     const m = ln.match(PRESET_LINE_RE);
     if (m) {
-      return { preset: m[1].toLowerCase() as VoicePresetId, text: m[2] };
+      return {
+        speaker: (m[1] ?? "").trim(),
+        preset: m[2].toLowerCase() as VoicePresetId,
+        text: m[3],
+      };
     }
-    return { preset: fallbackPreset, text: ln.trim() };
+    return { speaker: fallbackSpeaker, preset: fallbackPreset, text: ln.trim() };
   });
 }
 
-function serializeTurns(turns: DialogueTurn[]): { dialogue: string; primaryPreset: VoicePresetId } {
+function serializeTurns(turns: DialogueTurn[]): {
+  dialogue: string;
+  primaryPreset: VoicePresetId;
+  primarySpeaker: string;
+} {
   const cleaned = turns.filter((t) => t.text.trim().length > 0 || turns.length === 1);
   if (cleaned.length === 0) {
-    return { dialogue: "", primaryPreset: "male" };
+    return { dialogue: "", primaryPreset: "male", primarySpeaker: "" };
   }
   const primaryPreset = cleaned[0].preset;
+  const primarySpeaker = cleaned[0].speaker.trim();
   if (cleaned.length === 1) {
-    return { dialogue: cleaned[0].text, primaryPreset };
+    return { dialogue: cleaned[0].text, primaryPreset, primarySpeaker };
   }
-  const dialogue = cleaned.map((t) => `[${t.preset}] ${t.text}`).join("\n");
-  return { dialogue, primaryPreset };
+  const dialogue = cleaned
+    .map((t) => {
+      const sp = t.speaker.trim();
+      return sp ? `[${sp}|${t.preset}] ${t.text}` : `[${t.preset}] ${t.text}`;
+    })
+    .join("\n");
+  return { dialogue, primaryPreset, primarySpeaker };
 }
 
 const SAMPLE_LINES: Record<string, string> = {
@@ -186,7 +205,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     );
   }
 
-  const turns = parseTurns(shot.dialogue, shot.voice_preset);
+  const turns = parseTurns(shot.dialogue, shot.voice_preset, shot.speaker_name);
   const currentSfx: SfxCue = shot.sfx ?? "auto";
 
   const update = <K extends keyof Shot>(key: K, value: Shot[K]) => {
@@ -194,22 +213,26 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   };
 
   const applyTurns = (nextTurns: DialogueTurn[]) => {
-    const { dialogue, primaryPreset } = serializeTurns(nextTurns);
+    const { dialogue, primaryPreset, primarySpeaker } = serializeTurns(nextTurns);
     onChangeShot({
       ...shot,
       dialogue,
       voice_preset: primaryPreset,
+      speaker_name:
+        nextTurns.length === 1 ? primarySpeaker || shot.speaker_name : shot.speaker_name,
     });
   };
 
   const handleMergeIntoOneVoice = () => {
     const primaryPreset = turns[0]?.preset ?? shot.voice_preset;
+    const primarySpeaker = turns[0]?.speaker.trim() || shot.speaker_name;
     const mergedText = turns
       .map((t) => t.text.trim())
       .filter(Boolean)
       .join(" ");
     onChangeShot({
       ...shot,
+      speaker_name: primarySpeaker,
       voice_preset: primaryPreset,
       dialogue: mergedText,
     });
@@ -220,16 +243,18 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const handleVoiceChange = (turnIdx: number, newPreset: VoicePresetId) => {
     const oldPreset = turns[turnIdx]?.preset ?? shot.voice_preset;
     if (oldPreset === newPreset) return;
+    const turnSpeaker =
+      turns[turnIdx]?.speaker.trim() || (turns.length === 1 ? shot.speaker_name : "");
 
     const updatedPanels = onBindCharacterVoice(
       shot.id,
       turnIdx,
-      shot.speaker_name,
+      turnSpeaker,
       newPreset,
       oldPreset,
       syncAcrossEpisode
     );
-    const charLabel = shot.speaker_name.trim();
+    const charLabel = turnSpeaker.trim();
     setSyncNotice(
       charLabel
         ? `Locked ${charLabel} (${updatedPanels} panel${updatedPanels === 1 ? "" : "s"})`
@@ -348,16 +373,18 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             </div>
           </div>
 
-          {/* Character Name (auto-locks to Series Voice Bible when voice changes) */}
-          <div className="mb-2">
-            <input
-              type="text"
-              placeholder="Character name (e.g. Jin, Hana)..."
-              value={shot.speaker_name}
-              onChange={(e) => update("speaker_name", e.target.value)}
-              className="w-full rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
-            />
-          </div>
+          {/* Character Name for single-speaker panels */}
+          {turns.length === 1 && (
+            <div className="mb-2">
+              <input
+                type="text"
+                placeholder="Character name (e.g. Jin, Hana)..."
+                value={shot.speaker_name}
+                onChange={(e) => update("speaker_name", e.target.value)}
+                className="w-full rounded border bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+              />
+            </div>
+          )}
 
           <div className="mb-2 flex items-center justify-between text-[10px]">
             <label
@@ -381,6 +408,31 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                 key={idx}
                 className="rounded-lg border border-studio-border/80 bg-studio-canvas/80 p-2"
               >
+                {turns.length > 1 && (
+                  <div className="mb-1.5 flex items-center gap-1">
+                    <input
+                      type="text"
+                      placeholder={`Speaker ${idx + 1} (e.g. Hana)...`}
+                      value={turn.speaker}
+                      onChange={(e) => {
+                        const next = turns.map((t, i) =>
+                          i === idx ? { ...t, speaker: e.target.value } : t
+                        );
+                        applyTurns(next);
+                      }}
+                      className="min-w-0 flex-1 rounded border border-studio-border/70 bg-studio-surface px-1.5 py-0.5 text-[11px] font-semibold text-studio-ink placeholder:font-normal placeholder:text-studio-muted/50"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => applyTurns(turns.filter((_, i) => i !== idx))}
+                      title="Remove line"
+                      className="rounded p-1 text-studio-muted hover:text-studio-vermilion"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+
                 <div className="mb-1.5 flex items-center gap-1">
                   <select
                     value={turn.preset}
@@ -409,17 +461,6 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                       className={`h-3.5 w-3.5 ${previewKey === `turn-${idx}` ? "animate-pulse" : ""}`}
                     />
                   </button>
-
-                  {turns.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => applyTurns(turns.filter((_, i) => i !== idx))}
-                      title="Remove line"
-                      className="rounded p-1 text-studio-muted hover:text-studio-vermilion"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
                 </div>
 
                 <textarea
@@ -440,7 +481,9 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => applyTurns([...turns, { preset: "female_lead", text: "" }])}
+                onClick={() =>
+                  applyTurns([...turns, { speaker: "", preset: "female_lead", text: "" }])
+                }
                 className="flex flex-1 items-center justify-center gap-1 rounded-md border border-dashed border-studio-border py-1 text-[11px] text-studio-muted hover:border-studio-cobalt hover:text-studio-ink"
               >
                 <Plus className="h-3 w-3" />
@@ -752,7 +795,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                         : "bg-studio-elevated text-studio-muted hover:text-studio-ink"
                     }`}
                   >
-                    Line {i + 1}
+                    {t.speaker.trim() || `Line ${i + 1}`}
                   </button>
                 ))}
               </div>

@@ -457,7 +457,7 @@ def audit_and_enforce_episode_voices(
                     _extract_addressed_characters(resolved[t_idx - 1][2], canonical_names)
                 )
 
-            # Contradiction: turn's current speaker is addressing themselves by name!
+            # Contradiction 1: turn's current speaker is addressing themselves by name!
             if canon and canon in addressed_here:
                 candidates = [c for c in neighbor_addressed if c not in addressed_here and c in effective_bible]
                 if candidates:
@@ -469,10 +469,30 @@ def audit_and_enforce_episode_voices(
                     )
                     turn[1] = new_canon
                     turn[0] = new_preset
+            # Contradiction 2: in a 2-turn exchange, the other turn directly addresses a
+            # specific character Y from Voice Bible (e.g. Julian replies "lost you, Hana.")
+            # so THIS turn MUST be spoken by Y (unless Y is addressed here or is the other speaker).
+            elif len(resolved) == 2:
+                other_idx = 1 - t_idx
+                other_canon = resolved[other_idx][1]
+                other_addressed = _extract_addressed_characters(resolved[other_idx][2], canonical_names)
+                valid_reply_targets = [
+                    c for c in other_addressed
+                    if c in effective_bible and c != other_canon and c not in addressed_here
+                ]
+                if len(set(valid_reply_targets)) == 1:
+                    target_c = valid_reply_targets[0]
+                    target_p = effective_bible[target_c]
+                    if canon != target_c:
+                        fixes.append(
+                            f"Shot {s_idx + 1} turn {t_idx + 1}: fixed reply-addressee mismatch "
+                            f"'{canon or 'unnamed'}' ({preset}) -> '{target_c}' ({target_p})"
+                        )
+                        turn[1] = target_c
+                        turn[0] = target_p
             elif not canon and len(set(neighbor_addressed)) == 1:
                 cand = neighbor_addressed[0]
                 if cand not in addressed_here and cand in effective_bible:
-                    # Only adopt if compatible or currently unnamed
                     if effective_bible[cand] == preset:
                         turn[1] = cand
 
