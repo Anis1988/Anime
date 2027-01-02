@@ -23,6 +23,16 @@ export type VfxOverlay = "none" | "speed_lines" | "impact_flash" | "vignette" | 
 
 export type AmbientVfx = "none" | "embers" | "rain" | "sakura" | "snow" | "speed_pulse";
 
+export type AmbientAudio =
+  | "auto"
+  | "none"
+  | "rain"
+  | "clock_tick"
+  | "gala_crowd"
+  | "wind"
+  | "fireplace"
+  | "night_crickets";
+
 export type SfxCue =
   | "auto"
   | "none"
@@ -93,6 +103,7 @@ export interface Shot {
   transition: TransitionType;
   vfx: VfxOverlay;
   ambient_vfx?: AmbientVfx;
+  ambient_audio?: AmbientAudio;
   parallax_25d?: boolean;
   sfx?: SfxCue;
   speaker_name: string;
@@ -118,6 +129,7 @@ export interface Episode {
   bgm_filename: string | null;
   bgm_volume: number;
   auto_emotion_pacing?: boolean;
+  speaker_focus?: boolean;
   use_hw_accel?: boolean;
   thumbnail_shot_id?: string | null;
   shots: Shot[];
@@ -179,6 +191,11 @@ export interface SfxOption {
   label: string;
 }
 
+export interface AmbientAudioOption {
+  id: AmbientAudio;
+  label: string;
+}
+
 export interface YouTubePackage {
   title: string;
   description: string;
@@ -200,4 +217,5 @@ export interface HealthInfo {
   recommended_vision_models?: RecommendedVisionModel[];
   voices: VoiceOption[];
   sfx_options?: SfxOption[];
+  ambient_audio_options?: AmbientAudioOption[];
 }

@@ -19,6 +19,7 @@ import { VisualTimeline } from "./components/VisualTimeline";
 import { VoiceBibleModal } from "./components/VoiceBibleModal";
 import { YouTubeModal } from "./components/YouTubeModal";
 import type {
+  AmbientAudioOption,
   AnimeStyle,
   AspectRatio,
   CharacterPortrait,
@@ -41,6 +42,7 @@ export const App: React.FC = () => {
   const [project, setProject] = useState<SeriesProject | null>(null);
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [sfxOptions, setSfxOptions] = useState<SfxOption[]>([]);
+  const [ambientAudioOptions, setAmbientAudioOptions] = useState<AmbientAudioOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
   const [chatterboxConfigured, setChatterboxConfigured] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
@@ -81,6 +83,7 @@ export const App: React.FC = () => {
         setProject(proj);
         setVoices(health.voices);
         setSfxOptions(health.sfx_options ?? []);
+        setAmbientAudioOptions(health.ambient_audio_options ?? []);
         setOauthConfigured(health.youtube_oauth_configured);
         setChatterboxConfigured(Boolean(health.chatterbox_configured));
         setGeminiConfigured(Boolean(health.gemini_tts_configured));
@@ -1053,6 +1056,7 @@ function rewriteDialogueVoiceTags(
           shot={selectedShot}
           voices={voices}
           sfxOptions={sfxOptions}
+          ambientAudioOptions={ambientAudioOptions}
           onChangeShot={handleUpdateShot}
           onUpdateEpisode={updateActiveEpisode}
           onBindCharacterVoice={handleBindCharacterVoice}

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from models import (
+    AmbientAudioPreviewRequest,
     CharacterPortrait,
     CustomVoiceAnchor,
     Episode,
@@ -41,7 +42,12 @@ from services.cast_director import (
 from services.voice_guardian import audit_and_enforce_episode_voices
 from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
-from services.sound_fx import SFX_CATALOG, generate_sfx_cue
+from services.sound_fx import (
+    AMBIENT_AUDIO_CATALOG,
+    SFX_CATALOG,
+    generate_ambient_audio_bed,
+    generate_sfx_cue,
+)
 from services.voice_engine import (
     VOICE_ANCHOR_DIR,
     VOICE_MAP,
@@ -190,6 +196,7 @@ def health() -> dict[str, Any]:
             for k, v in VOICE_MAP.items()
         ],
         "sfx_options": SFX_CATALOG,
+        "ambient_audio_options": AMBIENT_AUDIO_CATALOG,
     }
 
 
@@ -902,6 +909,16 @@ def preview_sfx(req: SfxPreviewRequest) -> FileResponse:
     result = generate_sfx_cue(req.sfx, out_path)
     if not result or not result.exists():
         raise HTTPException(status_code=400, detail="Select a specific SFX cue to audition.")
+    return FileResponse(path=str(result), media_type="audio/wav", filename=result.name)
+
+
+@app.post("/api/ambient-audio/preview")
+def preview_ambient_audio(req: AmbientAudioPreviewRequest) -> FileResponse:
+    """Audition any scene-aware ambient audio bed (rain, clock tick, gala murmur, wind, etc.)."""
+    out_path = PREVIEWS_DIR / f"amb_{req.ambient_audio}_{uuid.uuid4().hex[:8]}.wav"
+    result = generate_ambient_audio_bed(req.ambient_audio, out_path, duration_sec=3.5)
+    if not result or not result.exists():
+        raise HTTPException(status_code=400, detail="Select a specific ambient audio layer to audition.")
     return FileResponse(path=str(result), media_type="audio/wav", filename=result.name)
 
 

@@ -30,6 +30,17 @@ VfxOverlay = Literal["none", "speed_lines", "impact_flash", "vignette", "letterb
 
 AmbientVfx = Literal["none", "embers", "rain", "sakura", "snow", "speed_pulse"]
 
+AmbientAudio = Literal[
+    "auto",
+    "none",
+    "rain",
+    "clock_tick",
+    "gala_crowd",
+    "wind",
+    "fireplace",
+    "night_crickets",
+]
+
 SfxCue = Literal[
     "auto",
     "none",
@@ -80,6 +91,7 @@ class Shot(BaseModel):
     transition: TransitionType = "cut"
     vfx: VfxOverlay = "none"
     ambient_vfx: AmbientVfx = "none"
+    ambient_audio: AmbientAudio = "auto"
     parallax_25d: bool = False
     sfx: SfxCue = "auto"
     speaker_name: str = ""
@@ -105,6 +117,7 @@ class Episode(BaseModel):
     bgm_filename: Optional[str] = None
     bgm_volume: float = Field(default=0.18, ge=0.0, le=1.0)
     auto_emotion_pacing: bool = True
+    speaker_focus: bool = True
     use_hw_accel: bool = True
     thumbnail_shot_id: Optional[str] = None
     shots: list[Shot] = Field(default_factory=list)
@@ -175,6 +188,10 @@ class VoicePreviewRequest(BaseModel):
 
 class SfxPreviewRequest(BaseModel):
     sfx: SfxCue = "sword_slash"
+
+
+class AmbientAudioPreviewRequest(BaseModel):
+    ambient_audio: AmbientAudio = "rain"
 
 
 class ThumbnailSelectRequest(BaseModel):

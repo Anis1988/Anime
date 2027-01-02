@@ -1,4 +1,5 @@
 import type {
+  AmbientAudio,
   CharacterPortrait,
   CustomVoiceAnchor,
   Episode,
@@ -207,6 +208,16 @@ export const api = {
       body: JSON.stringify({ sfx }),
     });
     if (!res.ok) throw new Error("Select a specific SFX cue to audition.");
+    return res.blob();
+  },
+
+  async previewAmbientAudio(ambientAudio: AmbientAudio): Promise<Blob> {
+    const res = await fetch("/api/ambient-audio/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ambient_audio: ambientAudio }),
+    });
+    if (!res.ok) throw new Error("Select a specific ambient audio layer to audition.");
     return res.blob();
   },
 

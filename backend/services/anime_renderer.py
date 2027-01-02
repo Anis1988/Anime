@@ -30,12 +30,13 @@ from models import (
 )
 from services.ocr_engine import strip_scene_headers_from_text
 from services.parallax_25d import split_foreground_background_25d
-from services.sound_fx import generate_scene_sfx
+from services.sound_fx import generate_scene_ambient_audio, generate_scene_sfx
 from services.vfx_particles import get_or_build_ambient_overlay
 from services.voice_engine import (
     build_subtitles,
     detect_scene_mood,
     extract_line_emotion,
+    get_emotion_pause_sec,
     parse_dialogue_turns_detailed,
     probe_audio_duration,
     strip_voice_tags_for_display,
@@ -47,7 +48,7 @@ _AAC_ENCODER_CACHE: Optional[str] = None
 _HW_VIDEO_ENCODER_CACHE: Optional[bool] = None
 
 SHOT_CACHE_DIR = Path(__file__).resolve().parent.parent / "storage" / "shot_cache"
-SHOT_CACHE_VERSION = "v4_fast4k"
+SHOT_CACHE_VERSION = "v5_ambient_focus"
 
 
 def _ffmpeg_encoders_output() -> str:
@@ -321,12 +322,156 @@ def prepare_styled_frame(
     return None, final_frame
 
 
+def _detect_speaker_focus_anchors(
+    styled_bgr: np.ndarray,
+    num_turns: int,
+) -> list[tuple[float, float]]:
+    """
+    Locate normalized (cx, cy) focus points for speech bubbles / speakers in natural
+    reading order (top-to-bottom, left-to-right). Falls back cleanly to balanced
+    left/right character framing when fewer bubbles than turns are detected.
+    """
+    if num_turns <= 1:
+        return [(0.5, 0.48)]
+
+    h, w = styled_bgr.shape[:2]
+    small_w = 320
+    small_h = max(120, int(round(h * (small_w / float(max(w, 1))))))
+    small = cv2.resize(styled_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    _, thresh = cv2.threshold(gray, 218, 255, cv2.THRESH_BINARY)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    frame_area = float(small_w * small_h)
+    bubbles: list[tuple[float, float, float]] = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < frame_area * 0.006 or area > frame_area * 0.22:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(cnt)
+        aspect = bw / float(max(bh, 1))
+        if aspect < 0.45 or aspect > 4.2:
+            continue
+        cx = (bx + bw * 0.5) / float(small_w)
+        cy = (by + bh * 0.5) / float(small_h)
+        if cy < 0.12 or cy > 0.88 or cx < 0.10 or cx > 0.90:
+            continue
+        bubbles.append((cx, cy, area))
+
+    bubbles.sort(key=lambda b: (int(b[1] / 0.18), b[0]))
+
+    anchors: list[tuple[float, float]] = []
+    for cx, cy, _ in bubbles[:num_turns]:
+        anchors.append((max(0.22, min(0.78, cx)), max(0.24, min(0.76, cy))))
+
+    defaults = [(0.30, 0.46), (0.70, 0.46), (0.34, 0.52), (0.66, 0.52)]
+    while len(anchors) < num_turns:
+        anchors.append(defaults[len(anchors) % len(defaults)])
+    return anchors
+
+
+def _compute_speaker_focus_schedule(
+    shot: Shot,
+    speech_duration: float,
+    effective_duration: float,
+    styled_bgr: np.ndarray,
+    enabled: bool = True,
+) -> list[tuple[float, float, float, float]]:
+    """
+    Build timed active-speaker focus windows `[(t_start, t_end, fx, fy), ...]`
+    for multi-speaker panels so the camera and soft spotlight follow whoever is
+    currently talking. Returns an empty list for single-speaker panels or when disabled.
+    """
+    if not enabled or not shot.dialogue.strip():
+        return []
+    turns = parse_dialogue_turns_detailed(
+        shot.dialogue, shot.voice_preset, default_speaker=shot.speaker_name
+    )
+    if len(turns) < 2:
+        return []
+
+    anchors = _detect_speaker_focus_anchors(styled_bgr, len(turns))
+    weights: list[float] = []
+    pauses: list[float] = []
+    for _, _, body in turns:
+        emo, clean = extract_line_emotion(body)
+        weights.append(float(max(6, len(clean.strip()))))
+        pauses.append(get_emotion_pause_sec(emo))
+
+    total_pauses = sum(pauses[:-1]) if len(pauses) > 1 else 0.0
+    spoken_budget = max(0.6, speech_duration - total_pauses)
+    total_w = sum(weights) or 1.0
+
+    schedule: list[tuple[float, float, float, float]] = []
+    cur = 0.0
+    for idx, w_val in enumerate(weights):
+        turn_dur = spoken_budget * (w_val / total_w)
+        t_end = effective_duration if idx == len(weights) - 1 else (cur + turn_dur + pauses[idx])
+        fx, fy = anchors[idx]
+        schedule.append((cur, min(effective_duration, t_end), fx, fy))
+        cur = t_end
+    return schedule
+
+
+def _sample_focus_at_time(
+    schedule: list[tuple[float, float, float, float]],
+    t_sec: float,
+) -> tuple[float, float]:
+    """Smoothly interpolate active speaker focus `(fx, fy)` with a 0.35s cosine glide."""
+    if not schedule:
+        return 0.5, 0.5
+    blend_sec = 0.35
+    for idx, (t0, t1, fx, fy) in enumerate(schedule):
+        if t_sec <= t1 or idx == len(schedule) - 1:
+            if idx > 0 and (t_sec - t0) < blend_sec:
+                prev_fx, prev_fy = schedule[idx - 1][2], schedule[idx - 1][3]
+                alpha = max(0.0, min(1.0, (t_sec - t0) / blend_sec))
+                ease = 0.5 - 0.5 * math.cos(math.pi * alpha)
+                return (
+                    prev_fx + (fx - prev_fx) * ease,
+                    prev_fy + (fy - prev_fy) * ease,
+                )
+            return fx, fy
+    return schedule[-1][2], schedule[-1][3]
+
+
+def _apply_speaker_spotlight(
+    frame_bgr: np.ndarray,
+    fx: float,
+    fy: float,
+    grid_x: np.ndarray,
+    grid_y: np.ndarray,
+) -> np.ndarray:
+    """
+    Apply a subtle, broadcast-clean radial spotlight centered on the active speaker
+    and speech bubble: keeps the active region at 100% crispness while gently
+    dimming the far inactive side by ~18% (fast low-res mask upscaled via C++).
+    """
+    dx = (grid_x - fx) / 0.58
+    dy = (grid_y - fy) / 0.68
+    dist2 = dx * dx + dy * dy
+    small_mask = np.clip(1.0 - 0.18 * np.minimum(dist2, 1.0), 0.82, 1.0).astype(np.float32)
+    h, w = frame_bgr.shape[:2]
+    mask = cv2.resize(small_mask, (w, h), interpolation=cv2.INTER_LINEAR)
+    out = np.empty_like(frame_bgr)
+    cv2.multiply(
+        frame_bgr,
+        cv2.merge([mask, mask, mask]),
+        dst=out,
+        dtype=cv2.CV_8U,
+    )
+    return out
+
+
 def _iter_fast_camera_frames(
     styled_bgr: np.ndarray,
     move: CameraMove,
     frames: int,
     target_w: int,
     target_h: int,
+    fps: int = 24,
+    focus_schedule: Optional[list[tuple[float, float, float, float]]] = None,
 ):
     """
     Fast SIMD/NEON OpenCV camera motion generator replacing slow CPU FFmpeg zoompan:
@@ -334,9 +479,18 @@ def _iter_fast_camera_frames(
       `action_shake`) pre-scale ONCE and emit zero-resize NumPy slices.
     - Zooming moves (`push_in`, `pull_out`, `dramatic_zoom`, `punch_zoom_shake`)
       crop and resize with OpenCV's multi-threaded C++ INTER_LINEAR.
+    - When `focus_schedule` has 2+ speaker turns, smoothly biases framing and
+      applies a subtle radial spotlight onto the active speaker / speech bubble.
     """
     ch, cw = styled_bgr.shape[:2]
     f = max(frames, 1)
+    use_focus = bool(focus_schedule and len(focus_schedule) >= 2)
+    if use_focus:
+        gy, gx = np.mgrid[0:90, 0:160].astype(np.float32)
+        grid_x = gx / 159.0
+        grid_y = gy / 89.0
+    else:
+        grid_x = grid_y = None
 
     # Zero-resize fast path for constant-zoom moves
     const_zoom_map: dict[str, float] = {
@@ -348,7 +502,7 @@ def _iter_fast_camera_frames(
         "action_shake": 1.12,
     }
     if move in const_zoom_map:
-        z_val = const_zoom_map[move]
+        z_val = max(const_zoom_map[move], 1.08) if use_focus else const_zoom_map[move]
         sw = max(target_w, int(round(target_w * z_val)))
         sh = max(target_h, int(round(target_h * z_val)))
         interp = cv2.INTER_AREA if (sw < cw and sh < ch) else cv2.INTER_LINEAR
@@ -356,7 +510,7 @@ def _iter_fast_camera_frames(
         max_x = max(0, sw - target_w)
         max_y = max(0, sh - target_h)
 
-        if move == "static":
+        if move == "static" and not use_focus:
             x0 = max_x // 2
             y0 = max_y // 2
             frame_bytes = np.ascontiguousarray(scaled[y0 : y0 + target_h, x0 : x0 + target_w]).tobytes()
@@ -366,7 +520,10 @@ def _iter_fast_camera_frames(
 
         for on in range(f):
             t = on / float(f)
-            if move == "pan_left":
+            if move == "static":
+                x0 = max_x // 2
+                y0 = max_y // 2
+            elif move == "pan_left":
                 x0 = int(round(max_x * (1.0 - t)))
                 y0 = max_y // 2
             elif move == "pan_right":
@@ -381,9 +538,19 @@ def _iter_fast_camera_frames(
                 dy = int(round(8.0 * scale_amp * math.cos(on * 2.3)))
                 x0 = max(0, min(max_x, (max_x // 2) + dx))
                 y0 = max(0, min(max_y, (max_y // 2) + dy))
+
+            fx, fy = 0.5, 0.5
+            if use_focus and focus_schedule is not None:
+                fx, fy = _sample_focus_at_time(focus_schedule, on / float(max(fps, 1)))
+                x0 += int(round((fx - 0.5) * max_x * 0.75))
+                y0 += int(round((fy - 0.5) * max_y * 0.45))
+
             x0 = max(0, min(max_x, x0))
             y0 = max(0, min(max_y, y0))
-            yield np.ascontiguousarray(scaled[y0 : y0 + target_h, x0 : x0 + target_w]).tobytes()
+            frame = np.ascontiguousarray(scaled[y0 : y0 + target_h, x0 : x0 + target_w])
+            if use_focus and grid_x is not None and grid_y is not None:
+                frame = _apply_speaker_spotlight(frame, fx, fy, grid_x, grid_y)
+            yield frame.tobytes()
         return
 
     # Dynamic zoom moves: crop exact sub-window + SIMD OpenCV resize
@@ -405,14 +572,27 @@ def _iter_fast_camera_frames(
         else:
             z = 1.02
 
+        if use_focus:
+            z = max(z, 1.06)
+
         crop_w = max(2, min(cw, int(round(cw / z))))
         crop_h = max(2, min(ch, int(round(ch / z))))
-        x0 = int(round((cw - crop_w) / 2.0 + dx))
-        y0 = int(round((ch - crop_h) / 2.0 + dy))
+        focus_bias_x = 0.0
+        focus_bias_y = 0.0
+        fx, fy = 0.5, 0.5
+        if use_focus and focus_schedule is not None:
+            fx, fy = _sample_focus_at_time(focus_schedule, on / float(max(fps, 1)))
+            focus_bias_x = (fx - 0.5) * (cw - crop_w) * 0.70
+            focus_bias_y = (fy - 0.5) * (ch - crop_h) * 0.45
+
+        x0 = int(round((cw - crop_w) / 2.0 + dx + focus_bias_x))
+        y0 = int(round((ch - crop_h) / 2.0 + dy + focus_bias_y))
         x0 = max(0, min(cw - crop_w, x0))
         y0 = max(0, min(ch - crop_h, y0))
         crop = styled_bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
         frame = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        if use_focus and grid_x is not None and grid_y is not None:
+            frame = _apply_speaker_spotlight(frame, fx, fy, grid_x, grid_y)
         yield frame.tobytes()
 
 
@@ -925,6 +1105,7 @@ def _compute_shot_cache_key(
     target_h: int,
     effective_duration: float,
     use_xfade: bool,
+    ambient_audio_path: Optional[Path] = None,
 ) -> str:
     h = hashlib.sha256()
     meta = {
@@ -937,8 +1118,10 @@ def _compute_shot_cache_key(
         "burn_sub": episode.burn_subtitles,
         "word_cap": episode.word_captions,
         "hw": episode.use_hw_accel,
+        "speaker_focus": episode.speaker_focus,
         "vfx": shot.vfx,
         "ambient_vfx": shot.ambient_vfx,
+        "ambient_audio": shot.ambient_audio,
         "parallax_25d": shot.parallax_25d,
         "camera_move": shot.camera_move,
         "transition": shot.transition,
@@ -948,7 +1131,7 @@ def _compute_shot_cache_key(
         "xfade": use_xfade,
     }
     h.update(json.dumps(meta, sort_keys=True).encode("utf-8"))
-    for fp in (panel_src, voice_path, sfx_path):
+    for fp in (panel_src, voice_path, sfx_path, ambient_audio_path):
         if fp and fp.exists():
             h.update(fp.read_bytes())
         else:
@@ -1392,12 +1575,23 @@ def render_episode(
             speech_duration = max(0.5, audio_dur)
             effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
+        ambient_audio_path = generate_scene_ambient_audio(
+            work_dir / f"amb_{idx:04d}.wav",
+            duration_sec=effective_duration,
+            ambient_audio=shot.ambient_audio,
+            ambient_vfx=shot.ambient_vfx,
+            dialogue=shot.dialogue,
+            chapter_marker=shot.chapter_marker,
+            image_filename=shot.image_filename,
+        )
+
         return {
             "idx": idx,
             "shot": shot,
             "scene_mood": scene_mood,
             "voice_path": voice_path,
             "sfx_path": sfx_path,
+            "ambient_audio_path": ambient_audio_path,
             "effective_duration": effective_duration,
             "speech_duration": speech_duration,
         }
@@ -1410,6 +1604,7 @@ def render_episode(
         scene_mood = job["scene_mood"]
         voice_path: Optional[Path] = job["voice_path"]
         sfx_path: Optional[Path] = job["sfx_path"]
+        ambient_audio_path: Optional[Path] = job["ambient_audio_path"]
         effective_duration: float = job["effective_duration"]
         speech_duration: float = job["speech_duration"]
 
@@ -1424,6 +1619,7 @@ def render_episode(
             target_h,
             effective_duration,
             use_xfade,
+            ambient_audio_path=ambient_audio_path,
         )
         cache_clip = SHOT_CACHE_DIR / f"{cache_key}.mov"
         if cache_clip.exists() and cache_clip.stat().st_size > 2048:
@@ -1431,6 +1627,8 @@ def render_episode(
                 voice_path.unlink(missing_ok=True)
             if sfx_path:
                 sfx_path.unlink(missing_ok=True)
+            if ambient_audio_path:
+                ambient_audio_path.unlink(missing_ok=True)
             return idx, cache_clip, True
 
         use_fast_pipe = not shot.parallax_25d
@@ -1472,24 +1670,41 @@ def render_episode(
             cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
 
         next_idx = 2
+        audio_inputs: list[str] = []
+        af_steps: list[str] = []
+        if has_voice:
+            af_steps.append(f"[1:a]apad=whole_dur={effective_duration:.3f}[vox]")
+            audio_inputs.append("[vox]")
+
         if sfx_path and sfx_path.exists():
             sfx_idx = next_idx
             next_idx += 1
             cmd.extend(["-i", str(sfx_path)])
             sfx_vol = 0.34 if scene_mood == "monster" else 0.26
-            if has_voice:
-                af_part = (
-                    f"[1:a]apad=whole_dur={effective_duration:.3f}[vox];"
-                    f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[sfx];"
-                    f"[vox][sfx]amix=inputs=2:duration=first:normalize=0[aout]"
-                )
-            else:
-                af_part = f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[aout]"
+            af_steps.append(
+                f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[sfx]"
+            )
+            audio_inputs.append("[sfx]")
+
+        if ambient_audio_path and ambient_audio_path.exists():
+            amb_idx = next_idx
+            next_idx += 1
+            cmd.extend(["-i", str(ambient_audio_path)])
+            amb_vol = 0.14 if has_voice else 0.24
+            af_steps.append(
+                f"[{amb_idx}:a]volume={amb_vol:.2f},apad=whole_dur={effective_duration:.3f}[amb]"
+            )
+            audio_inputs.append("[amb]")
+
+        if not audio_inputs:
+            af_part = "[1:a]anull[aout]"
+        elif len(audio_inputs) == 1:
+            af_part = ";".join(af_steps + [f"{audio_inputs[0]}anull[aout]"])
         else:
-            if has_voice:
-                af_part = f"[1:a]apad=whole_dur={effective_duration:.3f}[aout]"
-            else:
-                af_part = "[1:a]anull[aout]"
+            af_part = ";".join(
+                af_steps
+                + [f"{''.join(audio_inputs)}amix=inputs={len(audio_inputs)}:duration=first:normalize=0[aout]"]
+            )
 
         vf_part, next_idx, temp_files = _build_shot_video_filtergraph(
             shot=shot,
@@ -1509,6 +1724,18 @@ def render_episode(
             cmd=cmd,
             next_idx=next_idx,
             use_fast_pipe=use_fast_pipe,
+        )
+
+        focus_schedule = (
+            _compute_speaker_focus_schedule(
+                shot,
+                speech_duration,
+                effective_duration,
+                styled_bgr,
+                enabled=episode.speaker_focus,
+            )
+            if use_fast_pipe
+            else []
         )
 
         fc = f"{vf_part};{af_part}"
@@ -1532,7 +1759,13 @@ def render_episode(
                     tail_args,
                     clip_path,
                     frame_producer=lambda: _iter_fast_camera_frames(
-                        styled_bgr, shot.camera_move, frames, target_w, target_h
+                        styled_bgr,
+                        shot.camera_move,
+                        frames,
+                        target_w,
+                        target_h,
+                        fps=fps,
+                        focus_schedule=focus_schedule,
                     ),
                     use_hw_accel=episode.use_hw_accel,
                     target_w=target_w,
@@ -1558,6 +1791,8 @@ def render_episode(
                 voice_path.unlink(missing_ok=True)
             if sfx_path:
                 sfx_path.unlink(missing_ok=True)
+            if ambient_audio_path:
+                ambient_audio_path.unlink(missing_ok=True)
 
         return idx, clip_path, False
 
@@ -1850,6 +2085,16 @@ def render_shot_preview(
         speech_duration = max(0.5, audio_dur)
         effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
+    ambient_audio_path = generate_scene_ambient_audio(
+        work_dir / "preview_amb.wav",
+        duration_sec=effective_duration,
+        ambient_audio=shot.ambient_audio,
+        ambient_vfx=shot.ambient_vfx,
+        dialogue=shot.dialogue,
+        chapter_marker=shot.chapter_marker,
+        image_filename=shot.image_filename,
+    )
+
     use_fast_pipe = not shot.parallax_25d
     styled_frame = None if use_fast_pipe else (work_dir / "preview_styled.png")
     _, styled_bgr = prepare_styled_frame(
@@ -1915,6 +2160,14 @@ def render_shot_preview(
         af_steps.append(f"[{sfx_idx}:a]volume={sfx_vol:.2f},apad=whole_dur={effective_duration:.3f}[sfx]")
         audio_inputs.append("[sfx]")
 
+    if ambient_audio_path and ambient_audio_path.exists():
+        amb_idx = next_idx
+        next_idx += 1
+        cmd.extend(["-i", str(ambient_audio_path)])
+        amb_vol = 0.14 if has_voice else 0.24
+        af_steps.append(f"[{amb_idx}:a]volume={amb_vol:.2f},apad=whole_dur={effective_duration:.3f}[amb]")
+        audio_inputs.append("[amb]")
+
     if bgm_path and bgm_path.exists():
         bgm_idx = next_idx
         next_idx += 1
@@ -1947,6 +2200,18 @@ def render_shot_preview(
         use_fast_pipe=use_fast_pipe,
     )
 
+    focus_schedule = (
+        _compute_speaker_focus_schedule(
+            shot,
+            speech_duration,
+            effective_duration,
+            styled_bgr,
+            enabled=episode.speaker_focus,
+        )
+        if use_fast_pipe
+        else []
+    )
+
     fc = f"{vf_part};{';'.join(af_steps)}"
     base_cmd = [
         *cmd,
@@ -1967,7 +2232,13 @@ def render_shot_preview(
                 tail_args,
                 out_mp4,
                 frame_producer=lambda: _iter_fast_camera_frames(
-                    styled_bgr, shot.camera_move, frames, target_w, target_h
+                    styled_bgr,
+                    shot.camera_move,
+                    frames,
+                    target_w,
+                    target_h,
+                    fps=fps,
+                    focus_schedule=focus_schedule,
                 ),
                 use_hw_accel=episode.use_hw_accel,
                 target_w=target_w,
@@ -1987,6 +2258,8 @@ def render_shot_preview(
             styled_frame.unlink(missing_ok=True)
         for tf in temp_files:
             tf.unlink(missing_ok=True)
+        if ambient_audio_path:
+            ambient_audio_path.unlink(missing_ok=True)
     return out_mp4
 
 

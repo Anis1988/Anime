@@ -936,6 +936,158 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
             self.assertGreater(rendered.stat().st_size, 2048)
             self.assertFalse((work_dir / "preview_styled.png").exists())
 
+    def test_scene_aware_ambient_audio_resolves_and_synthesizes(self) -> None:
+        """Scene-aware ambient audio auto-matches environments, synthesizes 48 kHz stereo WAVs, and exposes API preview."""
+        import wave
+
+        import main
+        from models import AmbientAudioPreviewRequest
+        from services import sound_fx
+
+        self.assertEqual(sound_fx.resolve_ambient_audio("auto", ambient_vfx="rain"), "rain")
+        self.assertEqual(
+            sound_fx.resolve_ambient_audio("auto", dialogue="I fix broken clocks, Mr. Kang."),
+            "clock_tick",
+        )
+        self.assertEqual(
+            sound_fx.resolve_ambient_audio("auto", chapter_marker="The Chairman's Gala"),
+            "gala_crowd",
+        )
+        self.assertEqual(
+            sound_fx.resolve_ambient_audio("auto", dialogue="The wind on this rooftop is freezing."),
+            "wind",
+        )
+        self.assertEqual(
+            sound_fx.resolve_ambient_audio("auto", dialogue="Sit beside the warm fireplace."),
+            "fireplace",
+        )
+        self.assertEqual(
+            sound_fx.resolve_ambient_audio("auto", dialogue="Under the midnight moonlight."),
+            "night_crickets",
+        )
+        self.assertEqual(sound_fx.resolve_ambient_audio("gala_crowd", ambient_vfx="rain"), "gala_crowd")
+        self.assertEqual(sound_fx.resolve_ambient_audio("none", ambient_vfx="rain"), "none")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for bed in ("rain", "clock_tick", "gala_crowd", "wind", "fireplace", "night_crickets"):
+                wav_path = sound_fx.generate_ambient_audio_bed(
+                    bed, tmp_dir / f"{bed}.wav", duration_sec=1.2  # type: ignore[arg-type]
+                )
+                self.assertIsNotNone(wav_path)
+                assert wav_path is not None
+                self.assertTrue(wav_path.exists())
+                with wave.open(str(wav_path), "rb") as wf:
+                    self.assertEqual(wf.getnchannels(), 2)
+                    self.assertEqual(wf.getframerate(), 48000)
+                    self.assertGreater(wf.getnframes(), 48000)
+
+            health = main.health()
+            self.assertIn("ambient_audio_options", health)
+            self.assertGreaterEqual(len(health["ambient_audio_options"]), 7)
+
+            resp = main.preview_ambient_audio(AmbientAudioPreviewRequest(ambient_audio="clock_tick"))
+            self.assertEqual(resp.media_type, "audio/wav")
+            self.assertTrue(Path(resp.path).exists())
+
+    def test_active_speaker_focus_schedule_and_spotlight_render(self) -> None:
+        """Multi-speaker panels locate speech bubbles, build timed focus windows, and render with speaker focus + ambient audio."""
+        import cv2
+        import numpy as np
+        from services import anime_renderer
+
+        # Synthetic panel with two bright speech bubbles (left & right) on dark background
+        canvas = np.full((360, 640, 3), 45, dtype=np.uint8)
+        cv2.rectangle(canvas, (90, 90), (230, 175), (250, 250, 250), -1)
+        cv2.rectangle(canvas, (410, 100), (550, 185), (250, 250, 250), -1)
+
+        anchors = anime_renderer._detect_speaker_focus_anchors(canvas, num_turns=2)
+        self.assertEqual(len(anchors), 2)
+        self.assertLess(anchors[0][0], 0.45)
+        self.assertGreater(anchors[1][0], 0.55)
+
+        multi_shot = Shot(
+            id="s_focus",
+            image_filename="p_focus.png",
+            image_url="/media/panels/p_focus.png",
+            duration_sec=1.6,
+            camera_move="push_in",
+            transition="cut",
+            vfx="none",
+            parallax_25d=False,
+            sfx="none",
+            ambient_audio="clock_tick",
+            speaker_name="",
+            voice_preset="protagonist",
+            dialogue=(
+                "[Julian|protagonist] Keep the name, Grandfather.\n"
+                "[Chairman Kang|mentor] Step onto that stage now!"
+            ),
+        )
+        schedule = anime_renderer._compute_speaker_focus_schedule(
+            multi_shot,
+            speech_duration=1.4,
+            effective_duration=1.6,
+            styled_bgr=canvas,
+            enabled=True,
+        )
+        self.assertEqual(len(schedule), 2)
+        self.assertLess(schedule[0][2], 0.45)
+        self.assertGreater(schedule[1][2], 0.55)
+
+        # Disabled or single-speaker returns empty schedule
+        self.assertEqual(
+            anime_renderer._compute_speaker_focus_schedule(
+                multi_shot, 1.4, 1.6, canvas, enabled=False
+            ),
+            [],
+        )
+        single_shot = multi_shot.model_copy(update={"dialogue": "Just one speaker."})
+        self.assertEqual(
+            anime_renderer._compute_speaker_focus_schedule(
+                single_shot, 1.4, 1.6, canvas, enabled=True
+            ),
+            [],
+        )
+
+        # End-to-end piped preview with speaker_focus=True and ambient_audio="clock_tick"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            panels_dir = tmp_dir / "panels"
+            bgm_dir = tmp_dir / "bgm"
+            work_dir = tmp_dir / "work"
+            out_dir = tmp_dir / "out"
+            panels_dir.mkdir(parents=True, exist_ok=True)
+            bgm_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(panels_dir / "p_focus.png"), canvas)
+
+            ep = Episode(
+                id="ep_focus",
+                number=1,
+                title="Focus Test",
+                anime_style="original",
+                aspect_ratio="16:9",
+                resolution="1080p",
+                fps=24,
+                burn_subtitles=False,
+                bgm_mood="none",
+                bgm_volume=0.0,
+                use_hw_accel=False,
+                speaker_focus=True,
+                shots=[multi_shot],
+            )
+            with patch.object(anime_renderer, "synthesize_sync", return_value=None):
+                out_mp4 = anime_renderer.render_shot_preview(
+                    episode=ep,
+                    shot=multi_shot,
+                    panels_dir=panels_dir,
+                    bgm_dir=bgm_dir,
+                    work_dir=work_dir,
+                    out_mp4=out_dir / "preview_focus.mp4",
+                )
+            self.assertTrue(out_mp4.exists())
+            self.assertGreater(out_mp4.stat().st_size, 2048)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

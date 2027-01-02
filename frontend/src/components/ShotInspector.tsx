@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type {
+  AmbientAudio,
+  AmbientAudioOption,
   AmbientVfx,
   BgmMood,
   CameraMove,
@@ -32,6 +34,7 @@ interface ShotInspectorProps {
   shot: Shot | null;
   voices: VoiceOption[];
   sfxOptions: SfxOption[];
+  ambientAudioOptions: AmbientAudioOption[];
   onChangeShot: (updated: Shot) => void;
   onUpdateEpisode: (patch: Partial<Episode>) => void;
   onBindCharacterVoice: (
@@ -218,11 +221,23 @@ const DEFAULT_SFX_OPTIONS: SfxOption[] = [
   { id: "heartbeat", label: "Suspense Heartbeat" },
 ];
 
+const DEFAULT_AMBIENT_AUDIO_OPTIONS: AmbientAudioOption[] = [
+  { id: "auto", label: "Auto (Match Scene)" },
+  { id: "none", label: "None (Off)" },
+  { id: "rain", label: "Rain & Storm Ambience" },
+  { id: "clock_tick", label: "Clockmaker Workshop Ticking" },
+  { id: "gala_crowd", label: "Gala Hall & Chandelier Murmur" },
+  { id: "wind", label: "Rooftop Wind & Distant City" },
+  { id: "fireplace", label: "Warm Fireplace Crackle" },
+  { id: "night_crickets", label: "Quiet Night Crickets" },
+];
+
 export const ShotInspector: React.FC<ShotInspectorProps> = ({
   episode,
   shot,
   voices,
   sfxOptions,
+  ambientAudioOptions,
   onChangeShot,
   onUpdateEpisode,
   onBindCharacterVoice,
@@ -232,6 +247,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const [readingOcr, setReadingOcr] = useState(false);
   const [slicing, setSlicing] = useState(false);
   const [testingSfx, setTestingSfx] = useState(false);
+  const [testingAmbient, setTestingAmbient] = useState(false);
   const [voiceModalTurnIdx, setVoiceModalTurnIdx] = useState<number | null>(null);
   const [syncAcrossEpisode, setSyncAcrossEpisode] = useState(true);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
@@ -249,6 +265,8 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   }, [voices]);
 
   const activeSfxList = sfxOptions.length > 0 ? sfxOptions : DEFAULT_SFX_OPTIONS;
+  const activeAmbientList =
+    ambientAudioOptions.length > 0 ? ambientAudioOptions : DEFAULT_AMBIENT_AUDIO_OPTIONS;
 
   if (!shot) {
     return (
@@ -260,6 +278,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
 
   const turns = parseTurns(shot.dialogue, shot.voice_preset, shot.speaker_name);
   const currentSfx: SfxCue = shot.sfx ?? "auto";
+  const currentAmbient: AmbientAudio = shot.ambient_audio ?? "auto";
 
   const update = <K extends keyof Shot>(key: K, value: Shot[K]) => {
     onChangeShot({ ...shot, [key]: value });
@@ -364,6 +383,23 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
       alert(err instanceof Error ? err.message : "SFX preview failed");
     } finally {
       setTestingSfx(false);
+    }
+  };
+
+  const playAmbientSample = async () => {
+    const bedToPlay: AmbientAudio =
+      currentAmbient === "auto" || currentAmbient === "none" ? "rain" : currentAmbient;
+    setTestingAmbient(true);
+    try {
+      const blob = await api.previewAmbientAudio(bedToPlay);
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.onended = () => URL.revokeObjectURL(url);
+      await audio.play();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Ambient audio preview failed");
+    } finally {
+      setTestingAmbient(false);
     }
   };
 
@@ -713,6 +749,19 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                     className="accent-studio-cobalt"
                   />
                 </label>
+
+                <label
+                  className="flex cursor-pointer items-center justify-between text-[11px] text-studio-muted hover:text-studio-ink"
+                  title="During multi-speaker panels, glides camera framing and a subtle spotlight onto whoever is speaking"
+                >
+                  <span>Active Speaker Focus</span>
+                  <input
+                    type="checkbox"
+                    checked={episode.speaker_focus ?? true}
+                    onChange={(e) => onUpdateEpisode({ speaker_focus: e.target.checked })}
+                    className="accent-studio-cobalt"
+                  />
+                </label>
               </div>
 
               {/* Sound Effect (SFX) Layer */}
@@ -740,6 +789,37 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                     className="rounded-md border bg-studio-elevated p-1.5 text-amber-400 hover:bg-studio-border disabled:opacity-35"
                   >
                     <Volume2 className={`h-3.5 w-3.5 ${testingSfx ? "animate-pulse" : ""}`} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Scene Ambient Audio Bed */}
+              <div className="border-t pt-2.5">
+                <label className="mb-1 block text-[11px] font-semibold text-studio-ink">
+                  Ambient Audio Layer
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={currentAmbient}
+                    onChange={(e) => update("ambient_audio", e.target.value as AmbientAudio)}
+                    className="min-w-0 flex-1 rounded-md border bg-studio-canvas px-2 py-1.5 text-[11px] text-studio-ink"
+                  >
+                    {activeAmbientList.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={testingAmbient || currentAmbient === "none"}
+                    onClick={playAmbientSample}
+                    title="Audition this ambient scene audio layer"
+                    className="rounded-md border bg-studio-elevated p-1.5 text-sky-400 hover:bg-studio-border disabled:opacity-35"
+                  >
+                    <Volume2
+                      className={`h-3.5 w-3.5 ${testingAmbient ? "animate-pulse" : ""}`}
+                    />
                   </button>
                 </div>
               </div>
