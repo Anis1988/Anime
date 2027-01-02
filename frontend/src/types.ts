@@ -40,7 +40,14 @@ export type ResolutionPreset = "1080p" | "4k";
 
 export type SubtitleStyle = "manga_ink" | "anime_clean" | "retro_gold";
 
-export type VoiceEngine = "local" | "gemini" | "elevenlabs";
+export type VoiceEngine = "local" | "chatterbox" | "gemini" | "elevenlabs";
+
+export interface CustomVoiceAnchor {
+  filename: string;
+  audio_url: string;
+  ref_text: string;
+  duration_sec: number;
+}
 
 export type BgmMood = "auto" | "shonen_action" | "dark_fantasy" | "emotional_piano" | "none";
 
@@ -111,6 +118,7 @@ export interface SeriesProject {
   description: string;
   voice_bible?: Record<string, VoicePresetId>;
   character_aliases?: Record<string, string>;
+  custom_voice_anchors?: Record<string, CustomVoiceAnchor>;
   episodes: Episode[];
 }
 
@@ -150,6 +158,8 @@ export interface YouTubePackage {
 export interface HealthInfo {
   status: string;
   youtube_oauth_configured: boolean;
+  qwen3_voice_lock_available?: boolean;
+  chatterbox_configured?: boolean;
   gemini_tts_configured?: boolean;
   elevenlabs_configured?: boolean;
   voices: VoiceOption[];

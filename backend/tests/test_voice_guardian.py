@@ -12,7 +12,7 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from models import Episode, SeriesProject, Shot  # noqa: E402
+from models import CustomVoiceAnchor, Episode, SeriesProject, Shot, VoicePreviewRequest  # noqa: E402
 from services import cast_director, voice_engine, voice_guardian  # noqa: E402
 
 
@@ -445,6 +445,175 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
             effective_bible=bible,
         )
         self.assertNotEqual(canon_elder, "Julian")
+
+    def test_custom_voice_anchor_honors_aliases_and_salts_cache(self) -> None:
+        """Custom Voice Bible clips resolve via character aliases, salt cache on ref_text change, and drive Qwen3 Base cloning."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            anchor_dir = tmp_dir / "anchors"
+            anchor_dir.mkdir(parents=True, exist_ok=True)
+            custom_wav = anchor_dir / "custom_julian_1234.wav"
+            custom_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+
+            anchors = {
+                "Julian": CustomVoiceAnchor(
+                    filename=custom_wav.name,
+                    audio_url=f"/media/voice-anchors/{custom_wav.name}",
+                    ref_text="I came back for the clock.",
+                    duration_sec=4.2,
+                )
+            }
+            aliases = {"Mr Kang": "Julian"}
+
+            with patch.object(voice_engine, "VOICE_ANCHOR_DIR", anchor_dir):
+                resolved = voice_engine.resolve_custom_voice_anchor(
+                    "Mr. Kang",
+                    custom_voice_anchors=anchors,
+                    character_aliases=aliases,
+                )
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                path1, ref1, salt1 = resolved
+                self.assertEqual(path1, custom_wav)
+                self.assertEqual(ref1, "I came back for the clock.")
+
+                anchors["Julian"].ref_text = "I came back for the promise."
+                resolved2 = voice_engine.resolve_custom_voice_anchor(
+                    "Julian",
+                    custom_voice_anchors=anchors,
+                    character_aliases=aliases,
+                )
+                assert resolved2 is not None
+                self.assertNotEqual(salt1, resolved2[2])
+
+                cloned_calls: list[tuple[Path, str]] = []
+
+                def fake_clone(text: str, ref_audio: Path, ref_text: str, out_wav: Path, temperature: float = 0.78) -> bool:
+                    cloned_calls.append((ref_audio, ref_text))
+                    out_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+                    return True
+
+                with (
+                    patch.object(voice_engine, "VOICE_CACHE_DIR", tmp_dir / "cache"),
+                    patch.object(voice_engine._QWEN3_BASE, "available", return_value=True),
+                    patch.object(voice_engine._QWEN3_BASE, "clone", side_effect=fake_clone),
+                    patch.object(
+                        voice_engine,
+                        "_master_voice_clip",
+                        side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                    ),
+                ):
+                    asyncio.run(
+                        voice_engine.synthesize_speech(
+                            "We leave tonight.",
+                            "protagonist",
+                            tmp_dir / "out.wav",
+                            voice_engine="local",
+                            speaker_name="Mr Kang",
+                            custom_voice_anchors=anchors,
+                            character_aliases=aliases,
+                        )
+                    )
+                self.assertEqual(len(cloned_calls), 1)
+                self.assertEqual(cloned_calls[0][0], custom_wav)
+                self.assertEqual(cloned_calls[0][1], "I came back for the promise.")
+
+    def test_chatterbox_expressive_clones_and_falls_back_gracefully(self) -> None:
+        """Chatterbox MLX clones custom clips with emotion exaggeration and auto-falls back to Qwen3 when absent."""
+        req = VoicePreviewRequest(
+            text="Don't touch that clock!",
+            voice_preset="protagonist",
+            voice_engine="chatterbox",
+            speaker_name="Julian",
+        )
+        self.assertEqual(req.voice_engine, "chatterbox")
+        self.assertEqual(req.speaker_name, "Julian")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            anchor_dir = tmp_dir / "anchors"
+            anchor_dir.mkdir(parents=True, exist_ok=True)
+            custom_wav = anchor_dir / "custom_julian_9999.wav"
+            custom_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+            anchors = {
+                "Julian": CustomVoiceAnchor(
+                    filename=custom_wav.name,
+                    audio_url=f"/media/voice-anchors/{custom_wav.name}",
+                    ref_text="",
+                    duration_sec=5.0,
+                )
+            }
+
+            cb_calls: list[tuple[Path, float]] = []
+
+            def fake_cb(
+                text: str,
+                ref_audio: Path,
+                out_wav: Path,
+                exaggeration: float = 0.55,
+                cfg_weight: float = 0.50,
+                temperature: float = 0.75,
+            ) -> bool:
+                cb_calls.append((ref_audio, exaggeration))
+                out_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+                return True
+
+            with (
+                patch.object(voice_engine, "VOICE_ANCHOR_DIR", anchor_dir),
+                patch.object(voice_engine, "VOICE_CACHE_DIR", tmp_dir / "cache1"),
+                patch.object(voice_engine._CHATTERBOX, "available", return_value=True),
+                patch.object(voice_engine._CHATTERBOX, "synthesize", side_effect=fake_cb),
+                patch.object(
+                    voice_engine,
+                    "_master_voice_clip",
+                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                ),
+            ):
+                asyncio.run(
+                    voice_engine.synthesize_speech(
+                        "STOP RIGHT THERE!!",
+                        "protagonist",
+                        tmp_dir / "cb_out.wav",
+                        vfx="speed_lines",
+                        voice_engine="chatterbox",
+                        speaker_name="Julian",
+                        custom_voice_anchors=anchors,
+                    )
+                )
+            self.assertEqual(len(cb_calls), 1)
+            self.assertEqual(cb_calls[0][0], custom_wav)
+            self.assertGreater(cb_calls[0][1], 0.6)
+
+            fallback_calls: list[Path] = []
+
+            def fake_qwen_clone(text: str, ref_audio: Path, ref_text: str, out_wav: Path, temperature: float = 0.78) -> bool:
+                fallback_calls.append(ref_audio)
+                out_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+                return True
+
+            with (
+                patch.object(voice_engine, "VOICE_ANCHOR_DIR", anchor_dir),
+                patch.object(voice_engine, "VOICE_CACHE_DIR", tmp_dir / "cache2"),
+                patch.object(voice_engine._CHATTERBOX, "available", return_value=False),
+                patch.object(voice_engine._QWEN3_BASE, "available", return_value=True),
+                patch.object(voice_engine._QWEN3_BASE, "clone", side_effect=fake_qwen_clone),
+                patch.object(
+                    voice_engine,
+                    "_master_voice_clip",
+                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                ),
+            ):
+                asyncio.run(
+                    voice_engine.synthesize_speech(
+                        "Fallback works cleanly.",
+                        "protagonist",
+                        tmp_dir / "fb_out.wav",
+                        voice_engine="chatterbox",
+                        speaker_name="Julian",
+                        custom_voice_anchors=anchors,
+                    )
+                )
+            self.assertEqual(fallback_calls, [custom_wav])
 
 
 if __name__ == "__main__":

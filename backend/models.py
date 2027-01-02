@@ -48,7 +48,7 @@ ResolutionPreset = Literal["1080p", "4k"]
 
 SubtitleStyle = Literal["manga_ink", "anime_clean", "retro_gold"]
 
-VoiceEngine = Literal["local", "gemini", "elevenlabs"]
+VoiceEngine = Literal["local", "chatterbox", "gemini", "elevenlabs"]
 
 BgmMood = Literal["auto", "shonen_action", "dark_fantasy", "emotional_piano", "none"]
 
@@ -119,12 +119,20 @@ class Episode(BaseModel):
     last_shorts_path: Optional[str] = None
 
 
+class CustomVoiceAnchor(BaseModel):
+    filename: str
+    audio_url: str
+    ref_text: str = ""
+    duration_sec: float = 0.0
+
+
 class SeriesProject(BaseModel):
     id: str = "default-series"
     title: str = "Untitled Manhwa Adaptation"
     description: str = "2D Anime adaptation produced with AniForge Studio."
     voice_bible: dict[str, VoicePresetId] = Field(default_factory=dict)
     character_aliases: dict[str, str] = Field(default_factory=dict)
+    custom_voice_anchors: dict[str, CustomVoiceAnchor] = Field(default_factory=dict)
     episodes: list[Episode] = Field(default_factory=list)
 
 
@@ -154,6 +162,7 @@ class VoicePreviewRequest(BaseModel):
     text: str
     voice_preset: VoicePresetId = "narrator"
     voice_engine: VoiceEngine = "local"
+    speaker_name: str = ""
 
 
 class SfxPreviewRequest(BaseModel):

@@ -1,16 +1,25 @@
-import React, { useState } from "react";
-import { BookMarked, Plus, Trash2, X } from "lucide-react";
-import type { VoiceOption, VoicePresetId } from "../types";
+import React, { useRef, useState } from "react";
+import { BookMarked, Mic, Plus, Trash2, Upload, Volume2, X } from "lucide-react";
+import { api } from "../api";
+import type {
+  CustomVoiceAnchor,
+  SeriesProject,
+  VoiceOption,
+  VoicePresetId,
+} from "../types";
 
 interface VoiceBibleModalProps {
   voiceBible: Record<string, VoicePresetId>;
   characterAliases: Record<string, string>;
+  customVoiceAnchors: Record<string, CustomVoiceAnchor>;
   voices: VoiceOption[];
   onSave: (
     nextBible: Record<string, VoicePresetId>,
     nextAliases: Record<string, string>,
+    nextCustomAnchors: Record<string, CustomVoiceAnchor>,
     applyAllEpisodes: boolean
   ) => void;
+  onProjectUpdated: (proj: SeriesProject) => void;
   onClose: () => void;
 }
 
@@ -39,19 +48,41 @@ function buildInitialRows(
   }));
 }
 
+function findAnchorEntry(
+  anchors: Record<string, CustomVoiceAnchor>,
+  name: string
+): [string, CustomVoiceAnchor] | null {
+  const target = name.trim().toLowerCase();
+  if (!target) return null;
+  for (const [k, v] of Object.entries(anchors)) {
+    if (k.trim().toLowerCase() === target) return [k, v];
+  }
+  return null;
+}
+
 export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
   voiceBible,
   characterAliases,
+  customVoiceAnchors,
   voices,
   onSave,
+  onProjectUpdated,
   onClose,
 }) => {
   const [rows, setRows] = useState<CharacterRow[]>(() =>
     buildInitialRows(voiceBible, characterAliases)
   );
+  const [anchors, setAnchors] = useState<Record<string, CustomVoiceAnchor>>(
+    () => ({ ...customVoiceAnchors })
+  );
   const [newName, setNewName] = useState("");
   const [newVoice, setNewVoice] = useState<VoicePresetId>("protagonist");
   const [newAliases, setNewAliases] = useState("");
+  const [uploadingFor, setUploadingFor] = useState<string | null>(null);
+  const [playingFor, setPlayingFor] = useState<string | null>(null);
+  const [anchorNotice, setAnchorNotice] = useState<string | null>(null);
+  const [anchorError, setAnchorError] = useState<string | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const handleAdd = () => {
     const clean = newName.trim();
@@ -60,6 +91,71 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
     setRows([...filtered, { name: clean, preset: newVoice, aliasesText: newAliases.trim() }]);
     setNewName("");
     setNewAliases("");
+  };
+
+  const handleUploadClip = async (characterName: string, file: File) => {
+    const clean = characterName.trim();
+    if (!clean) return;
+    setUploadingFor(clean);
+    setAnchorError(null);
+    setAnchorNotice(null);
+    try {
+      const existing = findAnchorEntry(anchors, clean);
+      const refText = existing?.[1].ref_text ?? "";
+      const res = await api.uploadVoiceAnchor(clean, file, refText);
+      const nextAnchors = { ...(res.project.custom_voice_anchors ?? {}) };
+      setAnchors(nextAnchors);
+      onProjectUpdated(res.project);
+      setAnchorNotice(
+        `Saved ${res.anchor.duration_sec}s voice clip for ${clean} — Qwen3 & Chatterbox will clone it.`
+      );
+    } catch (err) {
+      setAnchorError(err instanceof Error ? err.message : "Could not upload voice clip.");
+    } finally {
+      setUploadingFor(null);
+    }
+  };
+
+  const handleDeleteClip = async (characterName: string) => {
+    const clean = characterName.trim();
+    if (!clean) return;
+    setAnchorError(null);
+    setAnchorNotice(null);
+    try {
+      const updated = await api.deleteVoiceAnchor(clean);
+      setAnchors({ ...(updated.custom_voice_anchors ?? {}) });
+      onProjectUpdated(updated);
+      setAnchorNotice(`Removed custom voice clip for ${clean}.`);
+    } catch (err) {
+      setAnchorError(err instanceof Error ? err.message : "Could not remove voice clip.");
+    }
+  };
+
+  const handlePlayClip = (characterName: string, url: string) => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
+    }
+    if (playingFor === characterName) {
+      setPlayingFor(null);
+      return;
+    }
+    const audio = new Audio(`${url}?t=${Date.now()}`);
+    audioRef.current = audio;
+    setPlayingFor(characterName);
+    audio.onended = () => setPlayingFor(null);
+    audio.onerror = () => setPlayingFor(null);
+    void audio.play().catch(() => setPlayingFor(null));
+  };
+
+  const handleUpdateRefText = (characterName: string, refText: string) => {
+    const found = findAnchorEntry(anchors, characterName);
+    if (!found) return;
+    const [key, entry] = found;
+    setAnchors({
+      ...anchors,
+      [key]: { ...entry, ref_text: refText },
+    });
   };
 
   const handleCommit = (applyAll: boolean) => {
@@ -77,7 +173,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
         nextAliases[alias] = cleanName;
       }
     }
-    onSave(nextBible, nextAliases, applyAll);
+    onSave(nextBible, nextAliases, anchors, applyAll);
     onClose();
   };
 
@@ -87,7 +183,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[84vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border bg-studio-surface shadow-2xl"
+        className="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border bg-studio-surface shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between border-b px-4 py-3">
@@ -95,11 +191,11 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
             <BookMarked className="h-4 w-4 text-emerald-400" />
             <div>
               <h3 className="font-display text-sm font-bold text-studio-ink">
-                Series Character Voice Bible &amp; Aliases
+                Series Character Voice Bible, Aliases &amp; Custom Voice Clips
               </h3>
               <p className="text-[11px] text-studio-muted">
-                Bind multiple names to one person (e.g. Julian &rarr; Mr Kang), while keeping
-                relatives with the same last name (e.g. Chairman Kang) on separate voices.
+                Bind multiple names to one person (e.g. Julian &rarr; Mr Kang) and optionally upload
+                a 3&ndash;15s reference voice clip per character for exact Qwen3 / Chatterbox cloning.
               </p>
             </div>
           </div>
@@ -113,6 +209,17 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          {anchorNotice && (
+            <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-300">
+              {anchorNotice}
+            </div>
+          )}
+          {anchorError && (
+            <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-[11px] text-red-300">
+              {anchorError}
+            </div>
+          )}
+
           <div className="space-y-1.5 rounded-lg border border-studio-border/80 bg-studio-canvas/60 p-2.5">
             <div className="flex items-center gap-1.5">
               <input
@@ -163,58 +270,140 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
               in the inspector.
             </div>
           ) : (
-            <div className="space-y-2">
-              {rows.map((row, idx) => (
-                <div
-                  key={`${row.name}-${idx}`}
-                  className="space-y-1.5 rounded-lg border bg-studio-canvas px-3 py-2"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-xs font-semibold text-studio-ink">
-                      {row.name}
-                    </span>
-                    <select
-                      value={row.preset}
-                      onChange={(e) => {
-                        const copy = [...rows];
-                        copy[idx] = { ...row, preset: e.target.value as VoicePresetId };
-                        setRows(copy);
-                      }}
-                      className="w-48 rounded border bg-studio-surface px-2 py-1 text-xs text-studio-ink"
-                    >
-                      {voices.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => setRows(rows.filter((_, i) => i !== idx))}
-                      className="rounded p-1 text-studio-muted hover:text-red-400"
-                      title="Remove character"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+            <div className="space-y-2.5">
+              {rows.map((row, idx) => {
+                const anchorMatch = findAnchorEntry(anchors, row.name);
+                const anchor = anchorMatch?.[1] ?? null;
+                const isUploading = uploadingFor === row.name;
+                const isPlaying = playingFor === row.name;
+
+                return (
+                  <div
+                    key={`${row.name}-${idx}`}
+                    className="space-y-2 rounded-lg border bg-studio-canvas px-3 py-2.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-studio-ink">
+                        {row.name}
+                      </span>
+                      <select
+                        value={row.preset}
+                        onChange={(e) => {
+                          const copy = [...rows];
+                          copy[idx] = { ...row, preset: e.target.value as VoicePresetId };
+                          setRows(copy);
+                        }}
+                        className="w-48 rounded border bg-studio-surface px-2 py-1 text-xs text-studio-ink"
+                      >
+                        {voices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => setRows(rows.filter((_, i) => i !== idx))}
+                        className="rounded p-1 text-studio-muted hover:text-red-400"
+                        title="Remove character"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="w-16 shrink-0 text-[10px] font-medium uppercase tracking-wide text-studio-muted">
+                        Aliases:
+                      </span>
+                      <input
+                        type="text"
+                        placeholder="Other names for this same person (e.g. Mr Kang, Julian Kang)..."
+                        value={row.aliasesText}
+                        onChange={(e) => {
+                          const copy = [...rows];
+                          copy[idx] = { ...row, aliasesText: e.target.value };
+                          setRows(copy);
+                        }}
+                        className="min-w-0 flex-1 rounded border border-studio-border/60 bg-studio-surface/70 px-2 py-0.5 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5 rounded-md border border-studio-border/50 bg-studio-surface/40 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px]">
+                          <Mic
+                            className={`h-3.5 w-3.5 ${
+                              anchor ? "text-emerald-400" : "text-studio-muted"
+                            }`}
+                          />
+                          {anchor ? (
+                            <span className="font-medium text-emerald-300">
+                              Custom Voice Clip ({anchor.duration_sec}s)
+                            </span>
+                          ) : (
+                            <span className="text-studio-muted">
+                              Using built-in preset anchor (optional: upload 3&ndash;15s clip)
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          {anchor && (
+                            <button
+                              type="button"
+                              onClick={() => handlePlayClip(row.name, anchor.audio_url)}
+                              className="flex items-center gap-1 rounded border bg-studio-elevated px-2 py-0.5 text-[11px] text-studio-cobalt hover:bg-studio-border"
+                              title="Play reference voice clip"
+                            >
+                              <Volume2
+                                className={`h-3 w-3 ${isPlaying ? "animate-pulse" : ""}`}
+                              />
+                              {isPlaying ? "Stop" : "Play"}
+                            </button>
+                          )}
+
+                          <label className="flex cursor-pointer items-center gap-1 rounded border bg-studio-elevated px-2 py-0.5 text-[11px] text-studio-ink hover:bg-studio-border">
+                            <Upload className="h-3 w-3 text-amber-400" />
+                            {isUploading ? "Uploading..." : anchor ? "Replace" : "Upload Clip"}
+                            <input
+                              type="file"
+                              accept=".wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,audio/*"
+                              className="hidden"
+                              disabled={isUploading}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleUploadClip(row.name, file);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+
+                          {anchor && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteClip(row.name)}
+                              className="rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[11px] text-red-300 hover:bg-red-500/20"
+                              title="Remove custom voice clip and revert to built-in preset"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {anchor && (
+                        <input
+                          type="text"
+                          placeholder="Optional transcript of what is spoken in the clip (improves Qwen3 cloning accuracy)..."
+                          value={anchor.ref_text}
+                          onChange={(e) => handleUpdateRefText(row.name, e.target.value)}
+                          className="w-full rounded border border-studio-border/60 bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+                        />
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="shrink-0 text-[10px] font-medium uppercase tracking-wide text-studio-muted">
-                      Aliases:
-                    </span>
-                    <input
-                      type="text"
-                      placeholder="Other names for this same person (e.g. Mr Kang, Julian Kang)..."
-                      value={row.aliasesText}
-                      onChange={(e) => {
-                        const copy = [...rows];
-                        copy[idx] = { ...row, aliasesText: e.target.value };
-                        setRows(copy);
-                      }}
-                      className="min-w-0 flex-1 rounded border border-studio-border/60 bg-studio-surface/70 px-2 py-0.5 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

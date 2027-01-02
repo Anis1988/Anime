@@ -11,7 +11,7 @@ import subprocess
 import textwrap
 import wave
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import cv2
 import numpy as np
@@ -1154,6 +1154,7 @@ def render_episode(
     progress_cb: Optional[Callable[[int, str], None]] = None,
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
     character_aliases: Optional[dict[str, str]] = None,
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
 ) -> dict[str, Path]:
     """
     Full 2D Anime Episode Renderer:
@@ -1210,6 +1211,8 @@ def render_episode(
                 camera_move=shot.camera_move,
                 voice_engine=episode.voice_engine,
                 speaker_name=shot.speaker_name,
+                custom_voice_anchors=custom_voice_anchors,
+                character_aliases=character_aliases,
             )
 
         sfx_path = generate_scene_sfx(
@@ -1588,6 +1591,8 @@ def render_shot_preview(
     bgm_dir: Path,
     work_dir: Path,
     out_mp4: Path,
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Path:
     """
     Fast single-panel instant preview (~1-2s at 720p): renders the selected shot
@@ -1616,6 +1621,8 @@ def render_shot_preview(
             camera_move=shot.camera_move,
             voice_engine=episode.voice_engine,
             speaker_name=shot.speaker_name,
+            custom_voice_anchors=custom_voice_anchors,
+            character_aliases=character_aliases,
         )
 
     sfx_path = generate_scene_sfx(
@@ -1758,6 +1765,9 @@ def render_shorts_hook(
     output_dir: Path,
     max_panels: int = 5,
     burn_captions: bool = True,
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
 ) -> Path:
     """
     One-click YouTube Shorts (9:16 vertical 1080x1920) hook renderer:
@@ -1784,6 +1794,9 @@ def render_shorts_hook(
         bgm_dir=bgm_dir,
         work_dir=work_dir,
         output_dir=work_dir,
+        voice_bible=voice_bible,
+        character_aliases=character_aliases,
+        custom_voice_anchors=custom_voice_anchors,
     )
     target_mp4 = output_dir / f"episode_{episode.number:02d}_{episode.id[:6]}_shorts_9x16.mp4"
     output_dir.mkdir(parents=True, exist_ok=True)

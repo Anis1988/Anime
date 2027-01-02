@@ -1,4 +1,5 @@
 import type {
+  CustomVoiceAnchor,
   Episode,
   HealthInfo,
   RenderStatus,
@@ -133,15 +134,41 @@ export const api = {
     );
   },
 
+  async uploadVoiceAnchor(
+    characterName: string,
+    file: File,
+    refText = ""
+  ): Promise<{ character_name: string; anchor: CustomVoiceAnchor; project: SeriesProject }> {
+    const form = new FormData();
+    form.append("character_name", characterName);
+    form.append("ref_text", refText);
+    form.append("file", file);
+    return checkJson(await fetch("/api/voice-anchors/upload", { method: "POST", body: form }));
+  },
+
+  async deleteVoiceAnchor(characterName: string): Promise<SeriesProject> {
+    return checkJson(
+      await fetch(`/api/voice-anchors/${encodeURIComponent(characterName)}`, {
+        method: "DELETE",
+      })
+    );
+  },
+
   async previewVoice(
     text: string,
     voicePreset: VoicePresetId,
-    voiceEngine: VoiceEngine = "local"
+    voiceEngine: VoiceEngine = "local",
+    speakerName = ""
   ): Promise<Blob> {
     const res = await fetch("/api/voice/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice_preset: voicePreset, voice_engine: voiceEngine }),
+      body: JSON.stringify({
+        text,
+        voice_preset: voicePreset,
+        voice_engine: voiceEngine,
+        speaker_name: speakerName,
+      }),
     });
     if (!res.ok) throw new Error("Could not synthesize preview voice.");
     return res.blob();

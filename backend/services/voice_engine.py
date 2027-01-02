@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from models import Shot, VoiceEngine, VoicePresetId
 from services.ocr_engine import strip_scene_headers_from_text
@@ -25,12 +25,14 @@ TTS_PYTHON = BACKEND_ROOT / ".tts_venv" / "bin" / "python"
 QWEN3_WORKER = Path(__file__).resolve().parent / "qwen3_worker.py"
 QWEN3_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_voicedesign_8bit"
 QWEN3_BASE_MODEL_DIR = BACKEND_ROOT / "storage" / "qwen3_tts_base_8bit"
+CHATTERBOX_WORKER = Path(__file__).resolve().parent / "chatterbox_worker.py"
+CHATTERBOX_MODEL_DIR = BACKEND_ROOT / "storage" / "chatterbox_mlx"
 VOICE_ANCHOR_DIR = BACKEND_ROOT / "storage" / "voice_anchors"
 KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
 VOICE_CACHE_DIR = BACKEND_ROOT / "storage" / "voice_cache"
-VOICE_CACHE_VERSION = "v4_preset_anchor_lock"
+VOICE_CACHE_VERSION = "v5_custom_anchor_and_chatterbox"
 
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
@@ -343,8 +345,89 @@ class _Qwen3Client:
         )
 
 
+class _ChatterboxClient:
+    """Thread-safe persistent Apple Silicon MLX client for Chatterbox Expressive TTS."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self._model_dir = model_dir
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._disabled = False
+
+    def available(self) -> bool:
+        return (
+            not self._disabled
+            and TTS_PYTHON.exists()
+            and CHATTERBOX_WORKER.exists()
+            and (self._model_dir / "model.safetensors").exists()
+        )
+
+    def _ensure_started(self) -> bool:
+        if not self.available():
+            return False
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        try:
+            self._proc = subprocess.Popen(
+                [str(TTS_PYTHON), str(CHATTERBOX_WORKER), str(self._model_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+            ready_line = self._proc.stdout.readline() if self._proc.stdout else ""
+            data = json.loads(ready_line) if ready_line.strip() else {}
+            if not data.get("ready"):
+                err = str(data.get("error", "")).lower()
+                if "metal" in err:
+                    self._disabled = True
+                self._proc = None
+                return False
+            return True
+        except Exception:
+            self._proc = None
+            return False
+
+    def synthesize(
+        self,
+        text: str,
+        ref_audio: Optional[Path],
+        out_wav: Path,
+        exaggeration: float = 0.50,
+        cfg_weight: float = 0.50,
+        temperature: float = 0.75,
+    ) -> bool:
+        with self._lock:
+            if not self._ensure_started() or not self._proc or not self._proc.stdin or not self._proc.stdout:
+                return False
+            payload: dict[str, Any] = {
+                "text": text,
+                "exaggeration": exaggeration,
+                "cfg_weight": cfg_weight,
+                "temperature": temperature,
+                "lang_code": "en",
+                "out_path": str(out_wav),
+            }
+            if ref_audio is not None:
+                payload["ref_audio"] = str(ref_audio)
+            try:
+                self._proc.stdin.write(json.dumps(payload) + "\n")
+                self._proc.stdin.flush()
+                resp_line = self._proc.stdout.readline()
+                if not resp_line:
+                    self._proc = None
+                    return False
+                resp = json.loads(resp_line)
+                return bool(resp.get("ok")) and out_wav.exists() and out_wav.stat().st_size > 1024
+            except Exception:
+                self._proc = None
+                return False
+
+
 _QWEN3 = _Qwen3Client(QWEN3_MODEL_DIR)
 _QWEN3_BASE = _Qwen3Client(QWEN3_BASE_MODEL_DIR)
+_CHATTERBOX = _ChatterboxClient(CHATTERBOX_MODEL_DIR)
 _ANCHOR_LOCK = threading.Lock()
 
 _VOICE_ANCHOR_LINES: dict[VoicePresetId, str] = {
@@ -368,6 +451,70 @@ _VOICE_ANCHOR_LINES: dict[VoicePresetId, str] = {
 
 def is_qwen3_voice_lock_available() -> bool:
     return _QWEN3_BASE.available()
+
+
+def is_chatterbox_configured() -> bool:
+    return _CHATTERBOX.available()
+
+
+def resolve_custom_voice_anchor(
+    speaker_name: str,
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
+    voice_preset: VoicePresetId = "male",
+) -> Optional[tuple[Path, str, str]]:
+    """
+    Resolve a user-uploaded custom reference voice clip for `speaker_name` (honoring
+    `character_aliases` so 'Mr Kang' finds 'Julian's uploaded clip).
+    Returns `(wav_path, ref_text, cache_salt)` or None if no valid custom clip exists.
+    """
+    if not speaker_name or not custom_voice_anchors:
+        return None
+    cleaned = re.sub(r"\s*\([^)]*\)", "", speaker_name).strip()
+    if not cleaned:
+        return None
+
+    def _norm_key(val: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", val.lower()).strip()
+
+    cleaned_norm = _norm_key(cleaned)
+    candidates = [cleaned_norm]
+    if character_aliases:
+        alias_norm = {
+            _norm_key(k): _norm_key(v)
+            for k, v in character_aliases.items()
+            if k.strip() and v.strip()
+        }
+        mapped = alias_norm.get(cleaned_norm)
+        if mapped and mapped != cleaned_norm:
+            candidates.insert(0, mapped)
+
+    anchor_norm: dict[str, Any] = {
+        _norm_key(k): v for k, v in custom_voice_anchors.items() if k.strip()
+    }
+    entry = None
+    for cand in candidates:
+        entry = anchor_norm.get(cand)
+        if entry is not None:
+            break
+    if entry is None:
+        return None
+
+    filename = entry.get("filename", "") if isinstance(entry, dict) else getattr(entry, "filename", "")
+    ref_text = entry.get("ref_text", "") if isinstance(entry, dict) else getattr(entry, "ref_text", "")
+    if not filename:
+        return None
+
+    wav_path = VOICE_ANCHOR_DIR / Path(str(filename)).name
+    if not wav_path.exists() or wav_path.stat().st_size <= 4096:
+        return None
+
+    stat = wav_path.stat()
+    final_ref_text = str(ref_text or "").strip() or _VOICE_ANCHOR_LINES.get(
+        voice_preset, _VOICE_ANCHOR_LINES["male"]
+    )
+    cache_salt = f"custom:{wav_path.name}:{int(stat.st_mtime)}:{stat.st_size}:{hashlib.sha1(final_ref_text.encode('utf-8')).hexdigest()[:8]}"
+    return wav_path, final_ref_text, cache_salt
 
 
 def _canonical_anchor_speaker(speaker_name: str) -> str:
@@ -1152,11 +1299,14 @@ async def synthesize_speech(
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
     speaker_name: str = "",
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[Path]:
     """
     Synthesize genuinely natural, scene-aware human & monster anime dialogue
-    (including multi-character `[preset] line` panels) across Gemini TTS, ElevenLabs,
-    Qwen3-TTS 1.7B Voice Lock (Base ICL), Qwen3-TTS VoiceDesign, Kokoro-82M, and Edge-TTS.
+    (including multi-character `[preset] line` panels) across Chatterbox Expressive,
+    Gemini TTS, ElevenLabs, Qwen3-TTS 1.7B Voice Lock (Base ICL), Qwen3-TTS VoiceDesign,
+    Kokoro-82M, and Edge-TTS.
     """
     turns = parse_dialogue_turns_detailed(text, voice_preset, default_speaker=speaker_name)
     if not turns:
@@ -1171,6 +1321,8 @@ async def synthesize_speech(
             camera_move=camera_move,
             voice_engine=voice_engine,
             speaker_name=turn_speaker or speaker_name,
+            custom_voice_anchors=custom_voice_anchors,
+            character_aliases=character_aliases,
         )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1188,6 +1340,8 @@ async def synthesize_speech(
                 camera_move=camera_move,
                 voice_engine=voice_engine,
                 speaker_name=resolved_speaker,
+                custom_voice_anchors=custom_voice_anchors,
+                character_aliases=character_aliases,
             )
             if res and res.exists():
                 turn_files.append(res)
@@ -1206,6 +1360,8 @@ async def _synthesize_single_turn(
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
     speaker_name: str = "",
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[Path]:
     spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
@@ -1215,11 +1371,24 @@ async def _synthesize_single_turn(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cfg = VOICE_MAP.get(voice_preset, VOICE_MAP["narrator"])
 
+    custom_anchor = resolve_custom_voice_anchor(
+        speaker_name,
+        custom_voice_anchors=custom_voice_anchors,
+        character_aliases=character_aliases,
+        voice_preset=voice_preset,
+    )
+    anchor_salt = custom_anchor[2] if custom_anchor else "default"
+
     # Persistent lossless WAV voice cache: skips TTS & saves API credits on unchanged panels
     VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    lock_tag = "lock" if (voice_engine == "local" and _QWEN3_BASE.available()) else "std"
+    if voice_engine == "chatterbox" and _CHATTERBOX.available():
+        lock_tag = "chatterbox"
+    elif voice_engine in ("local", "chatterbox") and _QWEN3_BASE.available():
+        lock_tag = "lock"
+    else:
+        lock_tag = "std"
     cache_key = hashlib.sha256(
-        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{mood}|{spoken_text}".encode("utf-8")
+        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{anchor_salt}|{mood}|{spoken_text}".encode("utf-8")
     ).hexdigest()[:24]
     cache_wav = VOICE_CACHE_DIR / f"{cache_key}.wav"
     if cache_wav.exists() and cache_wav.stat().st_size > 4096:
@@ -1282,12 +1451,39 @@ async def _synthesize_single_turn(
                 return done
         el_mp3.unlink(missing_ok=True)
 
+    # 0c. Expressive Local MLX: Chatterbox (clones custom clip or locked preset anchor; falls back to Qwen3)
+    if voice_engine == "chatterbox" and _CHATTERBOX.available():
+        cb_wav = output_path.with_suffix(".chatterbox.wav")
+        ref_wav_for_cb: Optional[Path] = custom_anchor[0] if custom_anchor else None
+        if ref_wav_for_cb is None:
+            preset_anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
+            if preset_anchor is not None:
+                ref_wav_for_cb = preset_anchor[0]
+        exag_map = {"battle": 0.74, "monster": 0.78, "dramatic": 0.62, "emotional": 0.58, "normal": 0.48}
+        ok = await asyncio.to_thread(
+            _CHATTERBOX.synthesize,
+            spoken_text,
+            ref_wav_for_cb,
+            cb_wav,
+            exag_map.get(mood, 0.48),
+            0.50,
+            0.78 if mood in ("battle", "monster") else 0.72,
+        )
+        if ok:
+            done = _finalize_cached(cb_wav)
+            if done:
+                return done
+        cb_wav.unlink(missing_ok=True)
+
     # 1a. Primary: Local Qwen3-TTS 1.7B Base Voice Cloning Lock (100% consistent character voice)
     qwen_wav = output_path.with_suffix(".qwen3.wav")
     if _QWEN3_BASE.available():
-        anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
-        if anchor is not None:
-            ref_wav, ref_text = anchor
+        if custom_anchor is not None:
+            ref_wav, ref_text = custom_anchor[0], custom_anchor[1]
+        else:
+            anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
+            ref_wav, ref_text = anchor if anchor is not None else (None, "")
+        if ref_wav is not None and ref_text:
             ok = await asyncio.to_thread(
                 _QWEN3_BASE.clone,
                 spoken_text,
@@ -1423,6 +1619,8 @@ def synthesize_sync(
     camera_move: str = "push_in",
     voice_engine: VoiceEngine = "local",
     speaker_name: str = "",
+    custom_voice_anchors: Optional[dict[str, Any]] = None,
+    character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[Path]:
     return asyncio.run(
         synthesize_speech(
@@ -1433,5 +1631,7 @@ def synthesize_sync(
             camera_move=camera_move,
             voice_engine=voice_engine,
             speaker_name=speaker_name,
+            custom_voice_anchors=custom_voice_anchors,
+            character_aliases=character_aliases,
         )
     )

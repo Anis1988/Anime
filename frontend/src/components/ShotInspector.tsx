@@ -265,14 +265,24 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     window.setTimeout(() => setSyncNotice(null), 3000);
   };
 
-  const playVoiceSample = async (text: string, preset: VoicePresetId, key: string) => {
+  const playVoiceSample = async (
+    text: string,
+    preset: VoicePresetId,
+    key: string,
+    speakerName = ""
+  ) => {
     const spoken =
       text.trim() ||
       SAMPLE_LINES[preset] ||
       "Every seal on this door was broken from the inside.";
     setPreviewKey(key);
     try {
-      const blob = await api.previewVoice(spoken, preset, episode.voice_engine ?? "local");
+      const blob = await api.previewVoice(
+        spoken,
+        preset,
+        episode.voice_engine ?? "local",
+        speakerName
+      );
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       audio.onended = () => URL.revokeObjectURL(url);
@@ -453,7 +463,14 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                   <button
                     type="button"
                     disabled={previewKey !== null}
-                    onClick={() => playVoiceSample(turn.text, turn.preset, `turn-${idx}`)}
+                    onClick={() =>
+                      playVoiceSample(
+                        turn.text,
+                        turn.preset,
+                        `turn-${idx}`,
+                        turn.speaker.trim() || (turns.length === 1 ? shot.speaker_name : "")
+                      )
+                    }
                     title="Hear this character's voice"
                     className="rounded border bg-studio-surface p-1 text-studio-cobalt hover:bg-studio-elevated disabled:opacity-40"
                   >
@@ -765,9 +782,11 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                   <strong className="text-studio-ink">
                     {(episode.voice_engine ?? "local") === "local"
                       ? "Qwen3 Local"
-                      : episode.voice_engine === "gemini"
-                        ? "Gemini TTS"
-                        : "ElevenLabs"}
+                      : episode.voice_engine === "chatterbox"
+                        ? "Chatterbox Expressive"
+                        : episode.voice_engine === "gemini"
+                          ? "Gemini TTS"
+                          : "ElevenLabs"}
                   </strong>
                   , then click <strong>Use</strong>.
                 </p>

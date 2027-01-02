@@ -21,6 +21,7 @@ import { YouTubeModal } from "./components/YouTubeModal";
 import type {
   AnimeStyle,
   AspectRatio,
+  CustomVoiceAnchor,
   Episode,
   RenderStatus,
   ResolutionPreset,
@@ -39,6 +40,7 @@ export const App: React.FC = () => {
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [sfxOptions, setSfxOptions] = useState<SfxOption[]>([]);
   const [oauthConfigured, setOauthConfigured] = useState(false);
+  const [chatterboxConfigured, setChatterboxConfigured] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [elevenlabsConfigured, setElevenlabsConfigured] = useState(false);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
@@ -62,6 +64,7 @@ export const App: React.FC = () => {
         setVoices(health.voices);
         setSfxOptions(health.sfx_options ?? []);
         setOauthConfigured(health.youtube_oauth_configured);
+        setChatterboxConfigured(Boolean(health.chatterbox_configured));
         setGeminiConfigured(Boolean(health.gemini_tts_configured));
         setElevenlabsConfigured(Boolean(health.elevenlabs_configured));
         if (proj.episodes.length > 0) {
@@ -321,6 +324,7 @@ function rewriteDialogueVoiceTags(
   const handleSaveVoiceBibleModal = (
     nextBible: Record<string, VoicePresetId>,
     nextAliases: Record<string, string>,
+    nextCustomAnchors: Record<string, CustomVoiceAnchor>,
     applyAllEpisodes: boolean
   ) => {
     if (!project) return;
@@ -333,6 +337,7 @@ function rewriteDialogueVoiceTags(
         ...project,
         voice_bible: nextBible,
         character_aliases: nextAliases,
+        custom_voice_anchors: nextCustomAnchors,
       },
       applyAllEpisodes
     );
@@ -605,6 +610,27 @@ function rewriteDialogueVoiceTags(
               </button>
               <button
                 type="button"
+                onClick={() => updateActiveEpisode({ voice_engine: "chatterbox" })}
+                title={
+                  chatterboxConfigured
+                    ? "Chatterbox Expressive Local MLX (Ready — high emotion & custom voice cloning)"
+                    : "Run ./setup_local_ai.sh --chatterbox to download Chatterbox MLX (falls back to Qwen3)"
+                }
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  activeEpisode.voice_engine === "chatterbox"
+                    ? "bg-studio-cobalt text-white"
+                    : "text-studio-muted hover:text-studio-ink"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    chatterboxConfigured ? "bg-emerald-400" : "bg-amber-400"
+                  }`}
+                />
+                Chatterbox
+              </button>
+              <button
+                type="button"
                 onClick={() => updateActiveEpisode({ voice_engine: "gemini" })}
                 title={
                   geminiConfigured
@@ -799,6 +825,11 @@ function rewriteDialogueVoiceTags(
             className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
           >
             <option value="local">Voice: Qwen3 Local</option>
+            <option value="chatterbox">
+              {chatterboxConfigured
+                ? "Voice: Chatterbox Expressive (Ready)"
+                : "Voice: Chatterbox Expressive (Run Setup)"}
+            </option>
             <option value="gemini">
               {geminiConfigured ? "Voice: Gemini TTS (Ready)" : "Voice: Gemini TTS (Add Key)"}
             </option>
@@ -966,8 +997,10 @@ function rewriteDialogueVoiceTags(
         <VoiceBibleModal
           voiceBible={project.voice_bible ?? {}}
           characterAliases={project.character_aliases ?? {}}
+          customVoiceAnchors={project.custom_voice_anchors ?? {}}
           voices={voices}
           onSave={handleSaveVoiceBibleModal}
+          onProjectUpdated={setProject}
           onClose={() => setShowVoiceBibleModal(false)}
         />
       )}

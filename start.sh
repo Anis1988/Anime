@@ -84,6 +84,7 @@ cleanup() {
   fi
   pkill -f "ollama serve" >/dev/null 2>&1 || true
   pkill -f "qwen3_worker.py" >/dev/null 2>&1 || true
+  pkill -f "chatterbox_worker.py" >/dev/null 2>&1 || true
   pkill -f "kokoro_worker.py" >/dev/null 2>&1 || true
   wait 2>/dev/null || true
   echo "All AniForge Studio & Ollama background services stopped."

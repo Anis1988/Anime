@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from models import (
+    CustomVoiceAnchor,
     Episode,
     RenderStatus,
     SeriesProject,
@@ -37,10 +38,14 @@ from services.ocr_engine import extract_panel_dialogue
 from services.panel_slicer import slice_manhwa_strip
 from services.sound_fx import SFX_CATALOG, generate_sfx_cue
 from services.voice_engine import (
+    VOICE_ANCHOR_DIR,
     VOICE_MAP,
     infer_character_voice,
+    is_chatterbox_configured,
     is_elevenlabs_configured,
     is_gemini_tts_configured,
+    is_qwen3_voice_lock_available,
+    probe_audio_duration,
     synthesize_speech,
 )
 from services.youtube_service import (
@@ -62,7 +67,7 @@ WORK_DIR = STORAGE_DIR / "work"
 PREVIEWS_DIR = STORAGE_DIR / "previews"
 PROJECTS_FILE = STORAGE_DIR / "projects.json"
 
-for d in (PANELS_DIR, BGM_DIR, RENDERS_DIR, EXPORTS_DIR, WORK_DIR, PREVIEWS_DIR):
+for d in (PANELS_DIR, BGM_DIR, RENDERS_DIR, EXPORTS_DIR, WORK_DIR, PREVIEWS_DIR, VOICE_ANCHOR_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="AniForge Studio API", version="1.0.0")
@@ -78,6 +83,7 @@ app.add_middleware(
 app.mount("/media/panels", StaticFiles(directory=str(PANELS_DIR)), name="panels")
 app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="renders")
 app.mount("/media/previews", StaticFiles(directory=str(PREVIEWS_DIR)), name="previews")
+app.mount("/media/voice-anchors", StaticFiles(directory=str(VOICE_ANCHOR_DIR)), name="voice_anchors")
 
 RENDER_JOBS: dict[str, RenderStatus] = {}
 RENDER_START_TIMES: dict[str, float] = {}
@@ -161,6 +167,8 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "video_output_dir": str(RENDERS_DIR),
         "youtube_oauth_configured": (BACKEND_ROOT / "client_secrets.json").exists(),
+        "qwen3_voice_lock_available": is_qwen3_voice_lock_available(),
+        "chatterbox_configured": is_chatterbox_configured(),
         "gemini_tts_configured": is_gemini_tts_configured(),
         "elevenlabs_configured": is_elevenlabs_configured(),
         "voices": [
@@ -516,16 +524,134 @@ async def upload_bgm(episode_id: str, file: UploadFile = File(...)) -> Episode:
     return ep
 
 
+@app.post("/api/voice-anchors/upload")
+async def upload_custom_voice_anchor(
+    character_name: str = Form(...),
+    ref_text: str = Form(default=""),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """
+    Upload a clean 3-15s custom reference voice clip (.wav/.mp3/.m4a/.ogg/.flac) for a
+    character in the Series Voice Bible. Converts & normalizes to 24 kHz mono PCM WAV
+    so Qwen3-TTS Base and Chatterbox MLX clone directly from the user's real audio.
+    """
+    clean_name = character_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Character name is required.")
+
+    raw_ext = Path(file.filename or "clip.wav").suffix.lower() or ".wav"
+    if raw_ext not in (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm"):
+        raise HTTPException(status_code=400, detail="Unsupported audio format. Use WAV, MP3, M4A, OGG, or FLAC.")
+
+    tmp_in = WORK_DIR / f"anchor_in_{uuid.uuid4().hex[:10]}{raw_ext}"
+    await _stream_upload_to_path(file, tmp_in)
+
+    import re as _re
+
+    slug = _re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_") or "character"
+    out_name = f"custom_{slug}_{uuid.uuid4().hex[:8]}.wav"
+    out_wav = VOICE_ANCHOR_DIR / out_name
+    try:
+        if shutil.which("ffmpeg"):
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(tmp_in),
+                "-t",
+                "15",
+                "-af",
+                (
+                    "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB,"
+                    "areverse,"
+                    "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB,"
+                    "areverse,"
+                    "dynaudnorm=f=150:g=15"
+                ),
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+                str(out_wav),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size <= 4096:
+                res2 = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(tmp_in),
+                        "-t",
+                        "15",
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(out_wav),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if res2.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size <= 4096:
+                    raise HTTPException(status_code=400, detail="Could not decode uploaded audio clip.")
+        else:
+            shutil.copyfile(tmp_in, out_wav)
+    finally:
+        tmp_in.unlink(missing_ok=True)
+
+    dur_sec = round(probe_audio_duration(out_wav), 1)
+    project = _load_project()
+    for existing_k in list(project.custom_voice_anchors.keys()):
+        if existing_k.strip().lower() == clean_name.lower():
+            old_entry = project.custom_voice_anchors.pop(existing_k)
+            old_file = VOICE_ANCHOR_DIR / Path(old_entry.filename).name
+            if old_file.exists() and old_file.name.startswith("custom_"):
+                old_file.unlink(missing_ok=True)
+
+    anchor = CustomVoiceAnchor(
+        filename=out_name,
+        audio_url=f"/media/voice-anchors/{out_name}",
+        ref_text=ref_text.strip(),
+        duration_sec=dur_sec,
+    )
+    project.custom_voice_anchors[clean_name] = anchor
+    _save_project(project)
+    return {"character_name": clean_name, "anchor": anchor, "project": project}
+
+
+@app.delete("/api/voice-anchors/{character_name}", response_model=SeriesProject)
+def delete_custom_voice_anchor(character_name: str) -> SeriesProject:
+    project = _load_project()
+    target_lower = character_name.strip().lower()
+    for existing_k in list(project.custom_voice_anchors.keys()):
+        if existing_k.strip().lower() == target_lower:
+            old_entry = project.custom_voice_anchors.pop(existing_k)
+            old_file = VOICE_ANCHOR_DIR / Path(old_entry.filename).name
+            if old_file.exists() and old_file.name.startswith("custom_"):
+                old_file.unlink(missing_ok=True)
+    _save_project(project)
+    return project
+
+
 @app.post("/api/voice/preview")
 async def preview_voice(req: VoicePreviewRequest) -> FileResponse:
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="Dialogue text is required.")
+    project = _load_project()
     out_path = PREVIEWS_DIR / f"preview_{uuid.uuid4().hex[:10]}.mp3"
     result = await synthesize_speech(
         req.text,
         req.voice_preset,
         out_path,
         voice_engine=req.voice_engine,
+        speaker_name=req.speaker_name,
+        custom_voice_anchors=project.custom_voice_anchors,
+        character_aliases=project.character_aliases,
     )
     if not result or not result.exists():
         raise HTTPException(status_code=500, detail="Voice synthesis failed.")
@@ -597,6 +723,7 @@ def start_render(episode_id: str, prep_elapsed_sec: float = 0.0) -> RenderStatus
                 progress_cb=on_progress,
                 voice_bible=project.voice_bible,
                 character_aliases=project.character_aliases,
+                custom_voice_anchors=project.custom_voice_anchors,
             )
 
             thumb_path = RENDERS_DIR / f"episode_{ep.number:02d}_{ep.id[:6]}_thumb.jpg"
@@ -696,7 +823,16 @@ def preview_single_shot(episode_id: str, shot_id: str) -> dict[str, Any]:
     out_mp4 = PREVIEWS_DIR / preview_name
     job_work = WORK_DIR / f"preview_{uuid.uuid4().hex[:8]}"
     try:
-        render_shot_preview(ep, shot, PANELS_DIR, BGM_DIR, job_work, out_mp4)
+        render_shot_preview(
+            ep,
+            shot,
+            PANELS_DIR,
+            BGM_DIR,
+            job_work,
+            out_mp4,
+            custom_voice_anchors=project.custom_voice_anchors,
+            character_aliases=project.character_aliases,
+        )
     finally:
         shutil.rmtree(job_work, ignore_errors=True)
 
@@ -813,6 +949,9 @@ def render_episode_shorts(episode_id: str, req: ShortsRenderRequest) -> dict[str
             output_dir=RENDERS_DIR,
             max_panels=req.max_panels,
             burn_captions=req.burn_captions,
+            voice_bible=project.voice_bible,
+            character_aliases=project.character_aliases,
+            custom_voice_anchors=project.custom_voice_anchors,
         )
     finally:
         shutil.rmtree(job_work, ignore_errors=True)
