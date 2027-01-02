@@ -6,6 +6,7 @@ import type {
   RenderStatus,
   SeriesProject,
   SfxCue,
+  VisionModelsInfo,
   VoiceEngine,
   VoicePresetId,
   YouTubePackage,
@@ -29,6 +30,10 @@ async function checkJson<T>(res: Response): Promise<T> {
 export const api = {
   async getHealth(): Promise<HealthInfo> {
     return checkJson(await fetch("/api/health"));
+  },
+
+  async getVisionModels(): Promise<VisionModelsInfo> {
+    return checkJson(await fetch("/api/vision-models"));
   },
 
   async getProject(): Promise<SeriesProject> {

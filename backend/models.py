@@ -136,6 +136,7 @@ class SeriesProject(BaseModel):
     id: str = "default-series"
     title: str = "Untitled Manhwa Adaptation"
     description: str = "2D Anime adaptation produced with AniForge Studio."
+    vision_model: str = "auto"
     voice_bible: dict[str, VoicePresetId] = Field(default_factory=dict)
     character_aliases: dict[str, str] = Field(default_factory=dict)
     custom_voice_anchors: dict[str, CustomVoiceAnchor] = Field(default_factory=dict)

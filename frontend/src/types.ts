@@ -128,10 +128,25 @@ export interface Episode {
   last_shorts_video_url?: string | null;
 }
 
+export interface RecommendedVisionModel {
+  id: string;
+  label: string;
+  size_hint: string;
+  installed?: boolean;
+}
+
+export interface VisionModelsInfo {
+  ollama_running: boolean;
+  installed_vision_models: string[];
+  active_vision_model: string | null;
+  recommended_vision_models: RecommendedVisionModel[];
+}
+
 export interface SeriesProject {
   id: string;
   title: string;
   description: string;
+  vision_model?: string;
   voice_bible?: Record<string, VoicePresetId>;
   character_aliases?: Record<string, string>;
   custom_voice_anchors?: Record<string, CustomVoiceAnchor>;
@@ -179,6 +194,10 @@ export interface HealthInfo {
   chatterbox_configured?: boolean;
   gemini_tts_configured?: boolean;
   elevenlabs_configured?: boolean;
+  ollama_running?: boolean;
+  installed_vision_models?: string[];
+  active_vision_model?: string | null;
+  recommended_vision_models?: RecommendedVisionModel[];
   voices: VoiceOption[];
   sfx_options?: SfxOption[];
 }

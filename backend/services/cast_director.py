@@ -29,6 +29,7 @@ _AUTO_TAGGABLE_EMOTIONS: set[str] = set(DIRECTOR_EMOTIONS) - {"calm"}
 
 _PREFERRED_VISION_MODELS = (
     "gemma4:26b",
+    "qwen3-vl:32b",
     "qwen3-vl:8b",
     "qwen3.8:27b",
     "gemma4:12b",
@@ -40,6 +41,12 @@ _PREFERRED_VISION_MODELS = (
     "minicpm-v",
     "llava",
 )
+
+RECOMMENDED_VISION_MODELS: list[dict[str, str]] = [
+    {"id": "qwen3-vl:8b", "label": "Qwen3-VL 8B (Fast)", "size_hint": "~6 GB"},
+    {"id": "gemma4:26b", "label": "Gemma 4 26B (Sharp & Balanced)", "size_hint": "~17 GB"},
+    {"id": "qwen3-vl:32b", "label": "Qwen3-VL 32B (Max Accuracy)", "size_hint": "~20 GB"},
+]
 
 
 def _ollama_host_port() -> tuple[str, int]:
@@ -54,8 +61,8 @@ def _ollama_host_port() -> tuple[str, int]:
     return raw or "127.0.0.1", 11434
 
 
-def discover_ollama_vision_model() -> Optional[str]:
-    """Detect a running local Ollama server and pick the best installed vision model."""
+def _fetch_ollama_model_names() -> Optional[list[str]]:
+    """Return list of installed Ollama model names, or None if Ollama is unreachable."""
     host, port = _ollama_host_port()
     conn = http.client.HTTPConnection(host, port, timeout=1.5)
     try:
@@ -68,10 +75,25 @@ def discover_ollama_vision_model() -> Optional[str]:
         return None
     finally:
         conn.close()
+    return [str(m.get("name", "")).strip() for m in data.get("models", []) if m.get("name")]
 
-    models = [str(m.get("name", "")).strip() for m in data.get("models", []) if m.get("name")]
+
+def _is_vision_model_name(name: str) -> bool:
+    low = name.lower()
+    return any(low == p or low.startswith(f"{p}:") or p in low for p in _PREFERRED_VISION_MODELS)
+
+
+def discover_ollama_vision_model(preferred_model: Optional[str] = None) -> Optional[str]:
+    """Detect a running local Ollama server and pick the selected or best installed vision model."""
+    models = _fetch_ollama_model_names()
     if not models:
         return None
+
+    pref_clean = (preferred_model or "").strip()
+    if pref_clean and pref_clean.lower() != "auto":
+        for m in models:
+            if m == pref_clean or m.startswith(f"{pref_clean}:"):
+                return m
 
     override = _read_env_value("OLLAMA_VISION_MODEL")
     if override:
@@ -86,6 +108,55 @@ def discover_ollama_vision_model() -> Optional[str]:
             if low == pref or low.startswith(f"{pref}:") or pref in low:
                 return m
     return None
+
+
+def list_ollama_vision_models(selected_model: str = "auto") -> dict[str, object]:
+    """Return Ollama running status, installed vision models, active resolved model, and recommended tiers."""
+    models = _fetch_ollama_model_names()
+    ollama_running = models is not None
+    installed_all = models or []
+    installed_vision = [m for m in installed_all if _is_vision_model_name(m)]
+
+    # Sort installed vision models by preference order
+    def _rank(name: str) -> int:
+        low = name.lower()
+        for idx, pref in enumerate(_PREFERRED_VISION_MODELS):
+            if low == pref or low.startswith(f"{pref}:") or pref in low:
+                return idx
+        return 999
+
+    installed_vision.sort(key=_rank)
+
+    active = None
+    if installed_all:
+        sel = (selected_model or "auto").strip()
+        if sel and sel.lower() != "auto":
+            for m in installed_all:
+                if m == sel or m.startswith(f"{sel}:"):
+                    active = m
+                    break
+        if not active:
+            override = _read_env_value("OLLAMA_VISION_MODEL")
+            if override:
+                for m in installed_all:
+                    if m == override or m.startswith(f"{override}:"):
+                        active = m
+                        break
+        if not active and installed_vision:
+            active = installed_vision[0]
+
+    recommended = []
+    for rec in RECOMMENDED_VISION_MODELS:
+        rec_id = rec["id"]
+        is_inst = any(m == rec_id or m.startswith(f"{rec_id}:") for m in installed_all)
+        recommended.append({**rec, "installed": is_inst})
+
+    return {
+        "ollama_running": ollama_running,
+        "installed_vision_models": installed_vision,
+        "active_vision_model": active,
+        "recommended_vision_models": recommended,
+    }
 
 
 def _apply_detected_emotion(line: str, raw_emotion: str) -> str:
@@ -171,9 +242,10 @@ def _call_ollama_vision_cast(
     known_cast: Optional[dict[str, VoicePresetId]],
     character_aliases: Optional[dict[str, str]] = None,
     extra_b64_images: Optional[list[str]] = None,
+    vision_model: Optional[str] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """Run 100% local Vision casting via Ollama (zero API keys, auto-unloads after 2m)."""
-    model_name = discover_ollama_vision_model()
+    model_name = discover_ollama_vision_model(preferred_model=vision_model)
     if not model_name:
         return None
 
@@ -565,6 +637,7 @@ def auto_cast_panel_with_vision(
     known_cast: Optional[dict[str, VoicePresetId]] = None,
     character_aliases: Optional[dict[str, str]] = None,
     character_portraits: Optional[dict[str, CharacterPortrait | dict]] = None,
+    vision_model: Optional[str] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """
     Use local Ollama Vision (or optional Gemini Vision) to inspect a manga panel,
@@ -632,6 +705,7 @@ def auto_cast_panel_with_vision(
         known_cast=known_cast,
         character_aliases=character_aliases,
         extra_b64_images=[b64 for _, b64 in ref_images],
+        vision_model=vision_model,
     )
     if local_cast is not None:
         return local_cast

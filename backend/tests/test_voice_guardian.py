@@ -779,6 +779,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                     known_cast: object = None,
                     character_aliases: object = None,
                     extra_b64_images: list[str] | None = None,
+                    vision_model: str | None = None,
                 ) -> tuple[str, str, str]:
                     seen_extra.append(list(extra_b64_images or []))
                     seen_prompts.append(prompt)
@@ -817,6 +818,123 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 res = main.delete_character_portrait("Julian")
                 self.assertFalse(portrait_path.exists())
                 self.assertNotIn("Julian", res.character_portraits)
+
+    def test_vision_model_switcher_lists_selects_and_falls_back_cleanly(self) -> None:
+        """Vision model switcher lists installed Ollama VL models, honors selection, and falls back when unpulled."""
+        import main
+
+        installed_all = ["llama3.2:3b", "qwen3-vl:8b", "gemma4:26b", "qwen3-vl:32b"]
+        with patch.object(cast_director, "_fetch_ollama_model_names", return_value=installed_all):
+            info_auto = cast_director.list_ollama_vision_models("auto")
+            self.assertTrue(info_auto["ollama_running"])
+            self.assertEqual(
+                info_auto["installed_vision_models"],
+                ["gemma4:26b", "qwen3-vl:32b", "qwen3-vl:8b"],
+            )
+            self.assertEqual(info_auto["active_vision_model"], "gemma4:26b")
+            self.assertGreaterEqual(len(info_auto["recommended_vision_models"]), 3)
+
+            # Selecting an installed model uses it directly
+            self.assertEqual(cast_director.discover_ollama_vision_model("qwen3-vl:8b"), "qwen3-vl:8b")
+            self.assertEqual(cast_director.discover_ollama_vision_model("qwen3-vl:32b"), "qwen3-vl:32b")
+
+            # Selecting a non-installed model falls back cleanly to best installed (gemma4:26b)
+            self.assertEqual(cast_director.discover_ollama_vision_model("nonexistent-vl:99b"), "gemma4:26b")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_projects = Path(tmp) / "projects.json"
+                with patch.object(main, "PROJECTS_FILE", tmp_projects):
+                    proj = SeriesProject(title="Vision Switch Test", vision_model="qwen3-vl:32b", episodes=[])
+                    main._save_project(proj)
+                    vm = main.get_vision_models()
+                    self.assertEqual(vm["active_vision_model"], "qwen3-vl:32b")
+                    health = main.health()
+                    self.assertTrue(health["ollama_running"])
+                    self.assertEqual(health["active_vision_model"], "qwen3-vl:32b")
+
+    def test_fast_4k_camera_frame_pipe_and_pipelined_render(self) -> None:
+        """Fast OpenCV camera generator + piped FFmpeg render work end-to-end without PNG disk writes."""
+        from services import anime_renderer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            panels_dir = tmp_dir / "panels"
+            bgm_dir = tmp_dir / "bgm"
+            work_dir = tmp_dir / "work"
+            out_dir = tmp_dir / "out"
+            panels_dir.mkdir(parents=True, exist_ok=True)
+            bgm_dir.mkdir(parents=True, exist_ok=True)
+
+            panel_path = panels_dir / "p1.png"
+            Image.new("RGB", (640, 360), color=(45, 70, 120)).save(panel_path, format="PNG")
+
+            # 1. prepare_styled_frame with write_to_disk=False skips PNG disk write
+            missing_png = work_dir / "should_not_exist.png"
+            written_path, styled_bgr = anime_renderer.prepare_styled_frame(
+                panel_path,
+                missing_png,
+                target_w=320,
+                target_h=180,
+                style="original",
+                vfx="none",
+                write_to_disk=False,
+            )
+            self.assertIsNone(written_path)
+            self.assertFalse(missing_png.exists())
+            self.assertEqual(styled_bgr.shape, (225, 400, 3))
+
+            # 2. _iter_fast_camera_frames produces exact BGR24 byte counts for constant-zoom and zooming moves
+            expected_bytes = 320 * 180 * 3
+            for move in ("static", "pan_left", "push_in", "punch_zoom_shake"):
+                chunks = list(
+                    anime_renderer._iter_fast_camera_frames(
+                        styled_bgr, move, frames=6, target_w=320, target_h=180  # type: ignore[arg-type]
+                    )
+                )
+                self.assertEqual(len(chunks), 6)
+                self.assertTrue(all(len(c) == expected_bytes for c in chunks))
+
+            # 3. End-to-end piped preview render with libx264 (sandbox-safe) produces valid MP4 without preview_styled.png
+            shot = Shot(
+                id="s_fast",
+                image_filename="p1.png",
+                image_url="/media/panels/p1.png",
+                duration_sec=1.0,
+                camera_move="push_in",
+                transition="cut",
+                vfx="none",
+                parallax_25d=False,
+                sfx="none",
+                speaker_name="",
+                voice_preset="narrator",
+                dialogue="",
+            )
+            ep = Episode(
+                id="ep_fast",
+                number=1,
+                title="Fast Pipe Test",
+                anime_style="original",
+                aspect_ratio="16:9",
+                resolution="1080p",
+                fps=24,
+                burn_subtitles=False,
+                bgm_mood="none",
+                bgm_volume=0.0,
+                use_hw_accel=False,
+                shots=[shot],
+            )
+            preview_mp4 = out_dir / "preview_fast.mp4"
+            rendered = anime_renderer.render_shot_preview(
+                episode=ep,
+                shot=shot,
+                panels_dir=panels_dir,
+                bgm_dir=bgm_dir,
+                work_dir=work_dir,
+                out_mp4=preview_mp4,
+            )
+            self.assertTrue(rendered.exists())
+            self.assertGreater(rendered.stat().st_size, 2048)
+            self.assertFalse((work_dir / "preview_styled.png").exists())
 
 
 if __name__ == "__main__":

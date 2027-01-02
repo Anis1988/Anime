@@ -35,6 +35,7 @@ from services.cast_director import (
     CHARACTER_PORTRAIT_DIR,
     apply_voice_bible_to_shot,
     auto_cast_panel_with_vision,
+    list_ollama_vision_models,
     lookup_bound_voice,
 )
 from services.voice_guardian import audit_and_enforce_episode_voices
@@ -168,6 +169,8 @@ def _collect_known_cast(project: SeriesProject) -> dict[str, VoicePresetId]:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    project = _load_project()
+    vision_info = list_ollama_vision_models(selected_model=project.vision_model)
     return {
         "status": "ok",
         "video_output_dir": str(RENDERS_DIR),
@@ -176,6 +179,7 @@ def health() -> dict[str, Any]:
         "chatterbox_configured": is_chatterbox_configured(),
         "gemini_tts_configured": is_gemini_tts_configured(),
         "elevenlabs_configured": is_elevenlabs_configured(),
+        **vision_info,
         "voices": [
             {
                 "id": k,
@@ -187,6 +191,13 @@ def health() -> dict[str, Any]:
         ],
         "sfx_options": SFX_CATALOG,
     }
+
+
+@app.get("/api/vision-models")
+def get_vision_models() -> dict[str, Any]:
+    """Refresh installed local Ollama Vision models without restarting the server."""
+    project = _load_project()
+    return list_ollama_vision_models(selected_model=project.vision_model)
 
 
 @app.get("/api/project", response_model=SeriesProject)
@@ -292,6 +303,7 @@ async def upload_panels(
                     known_cast=known_cast,
                     character_aliases=project.character_aliases,
                     character_portraits=project.character_portraits,
+                    vision_model=project.vision_model,
                 )
                 if vision_cast:
                     inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -347,6 +359,7 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
             known_cast=known_cast,
             character_aliases=project.character_aliases,
             character_portraits=project.character_portraits,
+            vision_model=project.vision_model,
         )
         if vision_cast:
             shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -412,6 +425,7 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                 known_cast=known_cast,
                 character_aliases=project.character_aliases,
                 character_portraits=project.character_portraits,
+                vision_model=project.vision_model,
             )
             if vision_cast:
                 shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -476,6 +490,7 @@ async def quick_generate_video(
                 known_cast=known_cast,
                 character_aliases=project.character_aliases,
                 character_portraits=project.character_portraits,
+                vision_model=project.vision_model,
             )
             if vision_cast:
                 inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -955,6 +970,7 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             known_cast=known_cast,
             character_aliases=project.character_aliases,
             character_portraits=project.character_portraits,
+            vision_model=project.vision_model,
         )
         if vision_cast:
             inferred_voice, speaker_name, detected_dialogue = vision_cast

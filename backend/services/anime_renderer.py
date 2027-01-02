@@ -47,7 +47,7 @@ _AAC_ENCODER_CACHE: Optional[str] = None
 _HW_VIDEO_ENCODER_CACHE: Optional[bool] = None
 
 SHOT_CACHE_DIR = Path(__file__).resolve().parent.parent / "storage" / "shot_cache"
-SHOT_CACHE_VERSION = "v3"
+SHOT_CACHE_VERSION = "v4_fast4k"
 
 
 def _ffmpeg_encoders_output() -> str:
@@ -131,6 +131,48 @@ def _run_ffmpeg_with_video_fallback(
         last_err = res.stderr[-500:]
         out_path.unlink(missing_ok=True)
     raise RuntimeError(f"FFmpeg video encode failed: {last_err}")
+
+
+def _run_ffmpeg_piped_with_video_fallback(
+    base_cmd: list[str],
+    tail_args: list[str],
+    out_path: Path,
+    frame_producer: Callable[[], Any],
+    use_hw_accel: bool,
+    target_w: int,
+    fast_preview: bool = False,
+) -> None:
+    """Stream raw BGR24 frames into FFmpeg stdin with VideoToolbox -> libx264 fallback."""
+    last_err = ""
+    for v_args in _video_encode_args(use_hw_accel, target_w, fast_preview=fast_preview):
+        cmd = [*base_cmd, *v_args, *tail_args, str(out_path)]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        try:
+            for frame_bytes in frame_producer():
+                try:
+                    proc.stdin.write(frame_bytes)
+                except BrokenPipeError:
+                    break
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        stderr_bytes = proc.stderr.read() if proc.stderr else b""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+        if rc == 0 and out_path.exists() and out_path.stat().st_size > 1024:
+            return
+        last_err = stderr_bytes.decode("utf-8", errors="replace")[-500:]
+        out_path.unlink(missing_ok=True)
+    raise RuntimeError(f"FFmpeg piped video encode failed: {last_err}")
 
 
 def get_target_dimensions(episode: Episode) -> tuple[int, int]:
@@ -238,16 +280,17 @@ def apply_vfx_overlay(canvas: np.ndarray, vfx: VfxOverlay) -> np.ndarray:
 
 def prepare_styled_frame(
     panel_path: Path,
-    out_path: Path,
+    out_path: Optional[Path],
     target_w: int,
     target_h: int,
     style: AnimeStyle,
     vfx: VfxOverlay,
-) -> tuple[Path, np.ndarray]:
+    write_to_disk: bool = True,
+) -> tuple[Optional[Path], np.ndarray]:
     """
     Create an oversampled canvas (1.25x target resolution) with a blurred
-    ambient anime backdrop + sharp centered/fitted 2D-styled panel so FFmpeg
-    zoompan camera moves never show black borders.
+    ambient anime backdrop + sharp centered/fitted 2D-styled panel so camera
+    moves never show black borders. Skips PNG disk write when `write_to_disk=False`.
     """
     img = cv2.imread(str(panel_path))
     if img is None:
@@ -271,9 +314,106 @@ def prepare_styled_frame(
     bg[y_off : y_off + nh, x_off : x_off + nw] = fg
 
     final_frame = apply_vfx_overlay(bg, vfx)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_path), final_frame)
-    return out_path, final_frame
+    if write_to_disk and out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_path), final_frame)
+        return out_path, final_frame
+    return None, final_frame
+
+
+def _iter_fast_camera_frames(
+    styled_bgr: np.ndarray,
+    move: CameraMove,
+    frames: int,
+    target_w: int,
+    target_h: int,
+):
+    """
+    Fast SIMD/NEON OpenCV camera motion generator replacing slow CPU FFmpeg zoompan:
+    - Constant-zoom moves (`static`, `pan_*`, `vertical_reveal`, `webtoon_pan_down`,
+      `action_shake`) pre-scale ONCE and emit zero-resize NumPy slices.
+    - Zooming moves (`push_in`, `pull_out`, `dramatic_zoom`, `punch_zoom_shake`)
+      crop and resize with OpenCV's multi-threaded C++ INTER_LINEAR.
+    """
+    ch, cw = styled_bgr.shape[:2]
+    f = max(frames, 1)
+
+    # Zero-resize fast path for constant-zoom moves
+    const_zoom_map: dict[str, float] = {
+        "static": 1.02,
+        "pan_left": 1.16,
+        "pan_right": 1.16,
+        "vertical_reveal": 1.18,
+        "webtoon_pan_down": 1.30,
+        "action_shake": 1.12,
+    }
+    if move in const_zoom_map:
+        z_val = const_zoom_map[move]
+        sw = max(target_w, int(round(target_w * z_val)))
+        sh = max(target_h, int(round(target_h * z_val)))
+        interp = cv2.INTER_AREA if (sw < cw and sh < ch) else cv2.INTER_LINEAR
+        scaled = cv2.resize(styled_bgr, (sw, sh), interpolation=interp)
+        max_x = max(0, sw - target_w)
+        max_y = max(0, sh - target_h)
+
+        if move == "static":
+            x0 = max_x // 2
+            y0 = max_y // 2
+            frame_bytes = np.ascontiguousarray(scaled[y0 : y0 + target_h, x0 : x0 + target_w]).tobytes()
+            for _ in range(f):
+                yield frame_bytes
+            return
+
+        for on in range(f):
+            t = on / float(f)
+            if move == "pan_left":
+                x0 = int(round(max_x * (1.0 - t)))
+                y0 = max_y // 2
+            elif move == "pan_right":
+                x0 = int(round(max_x * t))
+                y0 = max_y // 2
+            elif move in ("vertical_reveal", "webtoon_pan_down"):
+                x0 = max_x // 2
+                y0 = int(round(max_y * t))
+            else:  # action_shake
+                scale_amp = target_w / 1920.0
+                dx = int(round(10.0 * scale_amp * math.sin(on * 1.9)))
+                dy = int(round(8.0 * scale_amp * math.cos(on * 2.3)))
+                x0 = max(0, min(max_x, (max_x // 2) + dx))
+                y0 = max(0, min(max_y, (max_y // 2) + dy))
+            x0 = max(0, min(max_x, x0))
+            y0 = max(0, min(max_y, y0))
+            yield np.ascontiguousarray(scaled[y0 : y0 + target_h, x0 : x0 + target_w]).tobytes()
+        return
+
+    # Dynamic zoom moves: crop exact sub-window + SIMD OpenCV resize
+    for on in range(f):
+        t = on / float(f)
+        dx = 0.0
+        dy = 0.0
+        if move == "push_in":
+            z = min(1.0 + 0.18 * t, 1.22)
+        elif move == "pull_out":
+            z = max(1.20 - 0.18 * t, 1.0)
+        elif move == "dramatic_zoom":
+            z = min(1.0 + 0.30 * (t ** 0.65), 1.35)
+        elif move == "punch_zoom_shake":
+            z = min(1.0 + 0.32 * (t ** 0.45), 1.36)
+            decay = math.exp(-on / 12.0)
+            dx = 14.0 * (cw / 1920.0) * math.sin(on * 2.5) * decay
+            dy = 10.0 * (ch / 1080.0) * math.cos(on * 2.8) * decay
+        else:
+            z = 1.02
+
+        crop_w = max(2, min(cw, int(round(cw / z))))
+        crop_h = max(2, min(ch, int(round(ch / z))))
+        x0 = int(round((cw - crop_w) / 2.0 + dx))
+        y0 = int(round((ch - crop_h) / 2.0 + dy))
+        x0 = max(0, min(cw - crop_w, x0))
+        y0 = max(0, min(ch - crop_h, y0))
+        crop = styled_bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        frame = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        yield frame.tobytes()
 
 
 def _camera_zoompan_expr(
@@ -818,7 +958,7 @@ def _compute_shot_cache_key(
 
 def _build_shot_video_filtergraph(
     shot: Shot,
-    styled_frame: Path,
+    styled_frame: Optional[Path],
     styled_bgr: np.ndarray,
     work_dir: Path,
     prefix: str,
@@ -833,10 +973,11 @@ def _build_shot_video_filtergraph(
     skip_transition_fades: bool,
     cmd: list[str],
     next_idx: int,
+    use_fast_pipe: bool = False,
 ) -> tuple[str, int, list[Path]]:
     """
     Build the video portion of the FFmpeg filtergraph for a single shot:
-    - Standard 2D zoompan OR 2.5D foreground/background depth parallax
+    - Fast OpenCV-piped 2D camera stream OR legacy zoompan OR 2.5D depth parallax
     - Optional animated ambient particle overlay (screen blend)
     - Optional static subtitle OR timed word-by-word pop captions
     Returns `(video_filter_str_producing_[vout], updated_next_idx, temp_files_to_clean)`.
@@ -867,6 +1008,9 @@ def _build_shot_video_filtergraph(
             f"[p_bg][p_fg]overlay=0:0:shortest=1[v_cam]"
         )
         cur_label = "[v_cam]"
+    elif use_fast_pipe:
+        # Input [0:v] is already exact target_w x target_h BGR24 frames with camera motion applied
+        cur_label = "[0:v]"
     else:
         zp = _camera_zoompan_expr(shot.camera_move, frames, target_w, target_h, fps)
         v_steps.append(f"[0:v]{zp}[v_cam]")
@@ -1258,30 +1402,8 @@ def render_episode(
             "speech_duration": speech_duration,
         }
 
-    tts_workers = 3 if episode.voice_engine in ("gemini", "elevenlabs") else 1
-    prepared_by_idx: dict[int, dict] = {}
-    if tts_workers > 1 and total_shots > 1:
-        done_voices = 0
-        with ThreadPoolExecutor(max_workers=tts_workers) as vpool:
-            vfuts = [vpool.submit(_prepare_shot_audio, (i, s)) for i, s in enumerate(episode.shots)]
-            for fut in as_completed(vfuts):
-                res_job = fut.result()
-                prepared_by_idx[res_job["idx"]] = res_job
-                done_voices += 1
-                if progress_cb:
-                    pct = 5 + int((done_voices / max(total_shots, 1)) * 20)
-                    progress_cb(pct, f"Prepared voice {done_voices}/{total_shots} ({tts_workers}x parallel)...")
-    else:
-        for idx, shot in enumerate(episode.shots):
-            if progress_cb:
-                pct = 5 + int((idx / max(total_shots, 1)) * 20)
-                progress_cb(pct, f"Preparing voice {idx + 1}/{total_shots}...")
-            prepared_by_idx[idx] = _prepare_shot_audio((idx, shot))
-
-    shot_jobs: list[dict] = [prepared_by_idx[i] for i in range(total_shots)]
-    durations: list[float] = [j["effective_duration"] for j in shot_jobs]
-
-    # Phase 2: Parallel 2D/2.5D shot rendering with SHA-256 clip caching & Apple HW accel
+    # Phase 1 + Phase 2 pipelined: submit each shot to the fast OpenCV-piped 4K
+    # video renderer the instant its voice WAV finishes, overlapping TTS with encoding.
     def _render_single_shot(job: dict) -> tuple[int, Path, bool]:
         idx: int = job["idx"]
         shot: Shot = job["shot"]
@@ -1311,7 +1433,8 @@ def render_episode(
                 sfx_path.unlink(missing_ok=True)
             return idx, cache_clip, True
 
-        styled_frame = work_dir / f"styled_{idx:04d}.png"
+        use_fast_pipe = not shot.parallax_25d
+        styled_frame = None if use_fast_pipe else (work_dir / f"styled_{idx:04d}.png")
         _, styled_bgr = prepare_styled_frame(
             panel_src,
             styled_frame,
@@ -1319,10 +1442,29 @@ def render_episode(
             target_h,
             episode.anime_style,
             shot.vfx,
+            write_to_disk=not use_fast_pipe,
         )
 
         clip_path = work_dir / f"clip_{idx:04d}.mov"
-        cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
+        frames = max(int(round(effective_duration * fps)), fps)
+        if use_fast_pipe:
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "bgr24",
+                "-video_size",
+                f"{target_w}x{target_h}",
+                "-framerate",
+                str(fps),
+                "-i",
+                "pipe:0",
+            ]
+        else:
+            cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
+
         has_voice = bool(voice_path and voice_path.exists())
         if has_voice:
             cmd.extend(["-i", str(voice_path)])
@@ -1366,6 +1508,7 @@ def render_episode(
             skip_transition_fades=use_xfade,
             cmd=cmd,
             next_idx=next_idx,
+            use_fast_pipe=use_fast_pipe,
         )
 
         fc = f"{vf_part};{af_part}"
@@ -1383,19 +1526,32 @@ def render_episode(
         tail_args = ["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
 
         try:
-            _run_ffmpeg_with_video_fallback(
-                base_cmd,
-                tail_args,
-                clip_path,
-                use_hw_accel=episode.use_hw_accel,
-                target_w=target_w,
-            )
+            if use_fast_pipe:
+                _run_ffmpeg_piped_with_video_fallback(
+                    base_cmd,
+                    tail_args,
+                    clip_path,
+                    frame_producer=lambda: _iter_fast_camera_frames(
+                        styled_bgr, shot.camera_move, frames, target_w, target_h
+                    ),
+                    use_hw_accel=episode.use_hw_accel,
+                    target_w=target_w,
+                )
+            else:
+                _run_ffmpeg_with_video_fallback(
+                    base_cmd,
+                    tail_args,
+                    clip_path,
+                    use_hw_accel=episode.use_hw_accel,
+                    target_w=target_w,
+                )
             # Atomically store rendered shot in persistent cache for instant future re-renders
             tmp_cache = SHOT_CACHE_DIR / f".tmp_{cache_key}_{os.getpid()}.mov"
             shutil.copy2(clip_path, tmp_cache)
             tmp_cache.replace(cache_clip)
         finally:
-            styled_frame.unlink(missing_ok=True)
+            if styled_frame is not None:
+                styled_frame.unlink(missing_ok=True)
             for tf in temp_files:
                 tf.unlink(missing_ok=True)
             if voice_path:
@@ -1405,14 +1561,44 @@ def render_episode(
 
         return idx, clip_path, False
 
+    tts_workers = 3 if episode.voice_engine in ("gemini", "elevenlabs") else 1
     max_workers = min(4, max(1, (os.cpu_count() or 4) // 2), total_shots)
+    prepared_by_idx: dict[int, dict] = {}
     rendered_by_idx: dict[int, Path] = {}
     completed = 0
     cache_hits = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_render_single_shot, job) for job in shot_jobs]
-        for fut in as_completed(futures):
-            idx, clip_path, was_cached = fut.result()
+
+    with ThreadPoolExecutor(max_workers=max_workers) as rpool:
+        render_futures = []
+        if tts_workers > 1 and total_shots > 1:
+            done_voices = 0
+            with ThreadPoolExecutor(max_workers=tts_workers) as vpool:
+                vfuts = [vpool.submit(_prepare_shot_audio, (i, s)) for i, s in enumerate(episode.shots)]
+                for vfut in as_completed(vfuts):
+                    res_job = vfut.result()
+                    prepared_by_idx[res_job["idx"]] = res_job
+                    render_futures.append(rpool.submit(_render_single_shot, res_job))
+                    done_voices += 1
+                    if progress_cb:
+                        pct = 5 + int((done_voices / max(total_shots, 1)) * 20)
+                        progress_cb(
+                            pct,
+                            f"Prepared voice {done_voices}/{total_shots} & rendering shots in parallel...",
+                        )
+        else:
+            for idx, shot in enumerate(episode.shots):
+                if progress_cb:
+                    pct = 5 + int((idx / max(total_shots, 1)) * 20)
+                    progress_cb(
+                        pct,
+                        f"Preparing voice {idx + 1}/{total_shots} (rendering completed shots in background)...",
+                    )
+                res_job = _prepare_shot_audio((idx, shot))
+                prepared_by_idx[idx] = res_job
+                render_futures.append(rpool.submit(_render_single_shot, res_job))
+
+        for rfut in as_completed(render_futures):
+            idx, clip_path, was_cached = rfut.result()
             rendered_by_idx[idx] = clip_path
             completed += 1
             if was_cached:
@@ -1422,9 +1608,10 @@ def render_episode(
                 cache_note = f", {cache_hits} cached" if cache_hits else ""
                 progress_cb(
                     pct,
-                    f"Rendered {completed}/{total_shots} shots ({max_workers}x parallel{cache_note})...",
+                    f"Rendered {completed}/{total_shots} shots (fast 4K pipe, {max_workers}x parallel{cache_note})...",
                 )
 
+    durations: list[float] = [prepared_by_idx[i]["effective_duration"] for i in range(total_shots)]
     shot_clips = [rendered_by_idx[i] for i in range(total_shots)]
 
     # 3. Assemble timeline (true overlapping xfade + acrossfade, or lossless concat)
@@ -1663,7 +1850,8 @@ def render_shot_preview(
         speech_duration = max(0.5, audio_dur)
         effective_duration = max(base_dur, audio_dur + pause_sec + tail_pad)
 
-    styled_frame = work_dir / "preview_styled.png"
+    use_fast_pipe = not shot.parallax_25d
+    styled_frame = None if use_fast_pipe else (work_dir / "preview_styled.png")
     _, styled_bgr = prepare_styled_frame(
         panels_dir / shot.image_filename,
         styled_frame,
@@ -1671,6 +1859,7 @@ def render_shot_preview(
         target_h,
         episode.anime_style,
         shot.vfx,
+        write_to_disk=not use_fast_pipe,
     )
 
     bgm_vol = max(0.0, min(episode.bgm_volume, 0.8))
@@ -1684,7 +1873,24 @@ def render_shot_preview(
     elif bgm_vol <= 0.005:
         bgm_path = None
 
-    cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
+    frames = max(int(round(effective_duration * fps)), fps)
+    if use_fast_pipe:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "bgr24",
+            "-video_size",
+            f"{target_w}x{target_h}",
+            "-framerate",
+            str(fps),
+            "-i",
+            "pipe:0",
+        ]
+    else:
+        cmd = ["ffmpeg", "-y", "-i", str(styled_frame)]
     has_voice = bool(voice_path and voice_path.exists())
     if has_voice:
         cmd.extend(["-i", str(voice_path)])
@@ -1738,6 +1944,7 @@ def render_shot_preview(
         skip_transition_fades=False,
         cmd=cmd,
         next_idx=next_idx,
+        use_fast_pipe=use_fast_pipe,
     )
 
     fc = f"{vf_part};{';'.join(af_steps)}"
@@ -1754,16 +1961,30 @@ def render_shot_preview(
     ]
     tail_args = ["-movflags", "+faststart", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     try:
-        _run_ffmpeg_with_video_fallback(
-            base_cmd,
-            tail_args,
-            out_mp4,
-            use_hw_accel=episode.use_hw_accel,
-            target_w=target_w,
-            fast_preview=True,
-        )
+        if use_fast_pipe:
+            _run_ffmpeg_piped_with_video_fallback(
+                base_cmd,
+                tail_args,
+                out_mp4,
+                frame_producer=lambda: _iter_fast_camera_frames(
+                    styled_bgr, shot.camera_move, frames, target_w, target_h
+                ),
+                use_hw_accel=episode.use_hw_accel,
+                target_w=target_w,
+                fast_preview=True,
+            )
+        else:
+            _run_ffmpeg_with_video_fallback(
+                base_cmd,
+                tail_args,
+                out_mp4,
+                use_hw_accel=episode.use_hw_accel,
+                target_w=target_w,
+                fast_preview=True,
+            )
     finally:
-        styled_frame.unlink(missing_ok=True)
+        if styled_frame is not None:
+            styled_frame.unlink(missing_ok=True)
         for tf in temp_files:
             tf.unlink(missing_ok=True)
     return out_mp4

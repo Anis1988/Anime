@@ -24,6 +24,7 @@ import type {
   CharacterPortrait,
   CustomVoiceAnchor,
   Episode,
+  RecommendedVisionModel,
   RenderStatus,
   ResolutionPreset,
   SeriesProject,
@@ -44,6 +45,10 @@ export const App: React.FC = () => {
   const [chatterboxConfigured, setChatterboxConfigured] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const [elevenlabsConfigured, setElevenlabsConfigured] = useState(false);
+  const [ollamaRunning, setOllamaRunning] = useState(false);
+  const [installedVisionModels, setInstalledVisionModels] = useState<string[]>([]);
+  const [activeVisionModel, setActiveVisionModel] = useState<string | null>(null);
+  const [recommendedVisionModels, setRecommendedVisionModels] = useState<RecommendedVisionModel[]>([]);
   const [activeEpisodeId, setActiveEpisodeId] = useState<string | null>(null);
   const [selectedShotId, setSelectedShotId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -58,6 +63,18 @@ export const App: React.FC = () => {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const bgmInputRef = useRef<HTMLInputElement | null>(null);
 
+  const refreshVisionModels = async () => {
+    try {
+      const info = await api.getVisionModels();
+      setOllamaRunning(Boolean(info.ollama_running));
+      setInstalledVisionModels(info.installed_vision_models ?? []);
+      setActiveVisionModel(info.active_vision_model ?? null);
+      setRecommendedVisionModels(info.recommended_vision_models ?? []);
+    } catch {
+      // keep existing state on transient error
+    }
+  };
+
   useEffect(() => {
     Promise.all([api.getProject(), api.getHealth()])
       .then(([proj, health]) => {
@@ -68,6 +85,10 @@ export const App: React.FC = () => {
         setChatterboxConfigured(Boolean(health.chatterbox_configured));
         setGeminiConfigured(Boolean(health.gemini_tts_configured));
         setElevenlabsConfigured(Boolean(health.elevenlabs_configured));
+        setOllamaRunning(Boolean(health.ollama_running));
+        setInstalledVisionModels(health.installed_vision_models ?? []);
+        setActiveVisionModel(health.active_vision_model ?? null);
+        setRecommendedVisionModels(health.recommended_vision_models ?? []);
         if (proj.episodes.length > 0) {
           const ep = proj.episodes[0];
           setActiveEpisodeId(ep.id);
@@ -132,6 +153,12 @@ export const App: React.FC = () => {
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "Failed to save project");
     }
+  };
+
+  const handleSelectVisionModel = async (nextModel: string) => {
+    if (!project) return;
+    await persistProject({ ...project, vision_model: nextModel });
+    await refreshVisionModels();
   };
 
   const updateActiveEpisode = (patch: Partial<Episode>) => {
@@ -676,6 +703,46 @@ function rewriteDialogueVoiceTags(
               </button>
             </div>
 
+            <div
+              className="flex items-center gap-1.5 rounded-lg border bg-studio-canvas px-2 py-1"
+              title={
+                ollamaRunning
+                  ? `Local Ollama Vision (${activeVisionModel ?? "no vision model pulled"}) — switch models or pull gemma4:26b / qwen3-vl:32b`
+                  : "Ollama is offline — start the app or run 'ollama serve' for local Vision casting"
+              }
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  ollamaRunning && installedVisionModels.length > 0
+                    ? "bg-emerald-400"
+                    : "bg-amber-400"
+                }`}
+              />
+              <select
+                value={project.vision_model ?? "auto"}
+                onChange={(e) => void handleSelectVisionModel(e.target.value)}
+                onFocus={() => void refreshVisionModels()}
+                className="bg-transparent text-[11px] font-medium text-studio-ink focus:outline-none"
+                aria-label="Local Vision Model"
+              >
+                <option value="auto">
+                  Vision: Auto{activeVisionModel ? ` (${activeVisionModel})` : ""}
+                </option>
+                {installedVisionModels.map((m) => (
+                  <option key={m} value={m}>
+                    Vision: {m}
+                  </option>
+                ))}
+                {recommendedVisionModels
+                  .filter((r) => !r.installed && !installedVisionModels.includes(r.id))
+                  .map((r) => (
+                    <option key={r.id} value={r.id} disabled>
+                      {r.label} (ollama pull {r.id})
+                    </option>
+                  ))}
+              </select>
+            </div>
+
             <div className="flex items-center gap-1 rounded-lg border bg-studio-canvas p-0.5">
               <button
                 type="button"
@@ -839,6 +906,34 @@ function rewriteDialogueVoiceTags(
             <option value="elevenlabs">
               {elevenlabsConfigured ? "Voice: ElevenLabs (Ready)" : "Voice: ElevenLabs (Add Key)"}
             </option>
+          </select>
+
+          <select
+            value={project.vision_model ?? "auto"}
+            onChange={(e) => void handleSelectVisionModel(e.target.value)}
+            onFocus={() => void refreshVisionModels()}
+            title={
+              ollamaRunning
+                ? `Local Ollama Vision (${activeVisionModel ?? "no vision model installed"})`
+                : "Ollama is offline — start Ollama for local Vision casting"
+            }
+            className="rounded-md border bg-studio-canvas px-2 py-1 text-xs text-studio-ink"
+          >
+            <option value="auto">
+              Vision: Auto{activeVisionModel ? ` (${activeVisionModel})` : ""}
+            </option>
+            {installedVisionModels.map((m) => (
+              <option key={m} value={m}>
+                Vision: {m}
+              </option>
+            ))}
+            {recommendedVisionModels
+              .filter((r) => !r.installed && !installedVisionModels.includes(r.id))
+              .map((r) => (
+                <option key={r.id} value={r.id} disabled>
+                  {r.label} (ollama pull {r.id})
+                </option>
+              ))}
           </select>
 
           <input
