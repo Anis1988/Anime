@@ -47,6 +47,18 @@ if command -v ollama >/dev/null 2>&1; then
   else
     echo "[2.5/3] Local Ollama server already running."
   fi
+
+  if [ "${SKIP_VISION_PULL:-0}" != "1" ] && nc -z 127.0.0.1 11434 >/dev/null 2>&1; then
+    INSTALLED_MODELS="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' || true)"
+    for VMODEL in "qwen3-vl:8b" "gemma4:26b" "qwen3-vl:32b"; do
+      if echo "$INSTALLED_MODELS" | grep -qx "$VMODEL"; then
+        echo "  ✓ Vision model ready: $VMODEL"
+      else
+        echo "  ↓ Pulling local Vision model: $VMODEL (one-time download; set SKIP_VISION_PULL=1 to skip)..."
+        ollama pull "$VMODEL" || echo "  ! Could not pull $VMODEL (continuing with installed models)"
+      fi
+    done
+  fi
 fi
 
 echo "[3/3] Starting Backend (port $BACKEND_PORT) & Frontend (port $FRONTEND_PORT)..."
