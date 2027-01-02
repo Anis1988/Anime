@@ -35,6 +35,8 @@ from services.vfx_particles import get_or_build_ambient_overlay
 from services.voice_engine import (
     build_subtitles,
     detect_scene_mood,
+    extract_line_emotion,
+    parse_dialogue_turns_detailed,
     probe_audio_duration,
     strip_voice_tags_for_display,
     synthesize_sync,
@@ -1226,13 +1228,18 @@ def render_episode(
         base_dur = shot.duration_sec
         tail_pad = 0.35
         if episode.auto_emotion_pacing:
-            if scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
+            last_emo = ""
+            if shot.dialogue.strip():
+                parsed_turns = parse_dialogue_turns_detailed(shot.dialogue, shot.voice_preset, shot.speaker_name)
+                if parsed_turns:
+                    last_emo, _ = extract_line_emotion(parsed_turns[-1][2])
+            if last_emo in ("angry", "excited") or scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
                 pause_sec = max(0.15, shot.pause_after_sec * 0.55)
                 base_dur = min(shot.duration_sec, 2.8)
                 tail_pad = 0.20
-            elif scene_mood in ("emotional", "dramatic"):
-                pause_sec = shot.pause_after_sec + 0.25
-                tail_pad = 0.45
+            elif last_emo in ("heartbroken", "dramatic", "whisper") or scene_mood in ("emotional", "dramatic"):
+                pause_sec = shot.pause_after_sec + (0.35 if last_emo in ("heartbroken", "dramatic") else 0.25)
+                tail_pad = 0.48
 
         effective_duration = base_dur
         speech_duration = base_dur * 0.85
@@ -1636,13 +1643,18 @@ def render_shot_preview(
     base_dur = shot.duration_sec
     tail_pad = 0.35
     if episode.auto_emotion_pacing:
-        if scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
+        last_emo = ""
+        if shot.dialogue.strip():
+            parsed_turns = parse_dialogue_turns_detailed(shot.dialogue, shot.voice_preset, shot.speaker_name)
+            if parsed_turns:
+                last_emo, _ = extract_line_emotion(parsed_turns[-1][2])
+        if last_emo in ("angry", "excited") or scene_mood in ("battle", "monster") or shot.camera_move in ("action_shake", "punch_zoom_shake"):
             pause_sec = max(0.15, shot.pause_after_sec * 0.55)
             base_dur = min(shot.duration_sec, 2.8)
             tail_pad = 0.20
-        elif scene_mood in ("emotional", "dramatic"):
-            pause_sec = shot.pause_after_sec + 0.25
-            tail_pad = 0.45
+        elif last_emo in ("heartbroken", "dramatic", "whisper") or scene_mood in ("emotional", "dramatic"):
+            pause_sec = shot.pause_after_sec + (0.35 if last_emo in ("heartbroken", "dramatic") else 0.25)
+            tail_pad = 0.48
 
     effective_duration = base_dur
     speech_duration = base_dur * 0.85

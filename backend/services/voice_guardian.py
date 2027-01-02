@@ -14,7 +14,7 @@ from services.cast_director import (
 )
 from services.voice_engine import (
     parse_dialogue_turns_detailed,
-    strip_voice_tags_for_display,
+    strip_preset_tags_preserve_emotion,
 )
 
 _PREFERRED_AUDIT_MODELS = (
@@ -705,7 +705,7 @@ def audit_and_enforce_episode_voices(
                 shot.speaker_name = sp0
             if p0 != shot.voice_preset:
                 shot.voice_preset = p0
-            clean_b0 = strip_voice_tags_for_display(b0)
+            clean_b0 = strip_preset_tags_preserve_emotion(b0)
             if clean_b0 != shot.dialogue:
                 shot.dialogue = clean_b0
         else:

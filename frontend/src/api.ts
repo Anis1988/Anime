@@ -1,4 +1,5 @@
 import type {
+  CharacterPortrait,
   CustomVoiceAnchor,
   Episode,
   HealthInfo,
@@ -149,6 +150,26 @@ export const api = {
   async deleteVoiceAnchor(characterName: string): Promise<SeriesProject> {
     return checkJson(
       await fetch(`/api/voice-anchors/${encodeURIComponent(characterName)}`, {
+        method: "DELETE",
+      })
+    );
+  },
+
+  async uploadCharacterPortrait(
+    characterName: string,
+    file: File,
+    visualNotes = ""
+  ): Promise<{ character_name: string; portrait: CharacterPortrait; project: SeriesProject }> {
+    const form = new FormData();
+    form.append("character_name", characterName);
+    form.append("visual_notes", visualNotes);
+    form.append("file", file);
+    return checkJson(await fetch("/api/character-portraits/upload", { method: "POST", body: form }));
+  },
+
+  async deleteCharacterPortrait(characterName: string): Promise<SeriesProject> {
+    return checkJson(
+      await fetch(`/api/character-portraits/${encodeURIComponent(characterName)}`, {
         method: "DELETE",
       })
     );

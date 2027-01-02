@@ -14,7 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from PIL import Image
+
 from models import (
+    CharacterPortrait,
     CustomVoiceAnchor,
     Episode,
     RenderStatus,
@@ -29,6 +32,7 @@ from models import (
 )
 from services.anime_renderer import render_episode, render_shot_preview, render_shorts_hook
 from services.cast_director import (
+    CHARACTER_PORTRAIT_DIR,
     apply_voice_bible_to_shot,
     auto_cast_panel_with_vision,
     lookup_bound_voice,
@@ -67,7 +71,7 @@ WORK_DIR = STORAGE_DIR / "work"
 PREVIEWS_DIR = STORAGE_DIR / "previews"
 PROJECTS_FILE = STORAGE_DIR / "projects.json"
 
-for d in (PANELS_DIR, BGM_DIR, RENDERS_DIR, EXPORTS_DIR, WORK_DIR, PREVIEWS_DIR, VOICE_ANCHOR_DIR):
+for d in (PANELS_DIR, BGM_DIR, RENDERS_DIR, EXPORTS_DIR, WORK_DIR, PREVIEWS_DIR, VOICE_ANCHOR_DIR, CHARACTER_PORTRAIT_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="AniForge Studio API", version="1.0.0")
@@ -84,6 +88,7 @@ app.mount("/media/panels", StaticFiles(directory=str(PANELS_DIR)), name="panels"
 app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="renders")
 app.mount("/media/previews", StaticFiles(directory=str(PREVIEWS_DIR)), name="previews")
 app.mount("/media/voice-anchors", StaticFiles(directory=str(VOICE_ANCHOR_DIR)), name="voice_anchors")
+app.mount("/media/character-portraits", StaticFiles(directory=str(CHARACTER_PORTRAIT_DIR)), name="character_portraits")
 
 RENDER_JOBS: dict[str, RenderStatus] = {}
 RENDER_START_TIMES: dict[str, float] = {}
@@ -286,6 +291,7 @@ async def upload_panels(
                     voice_bible=project.voice_bible,
                     known_cast=known_cast,
                     character_aliases=project.character_aliases,
+                    character_portraits=project.character_portraits,
                 )
                 if vision_cast:
                     inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -340,6 +346,7 @@ def auto_cast_episode_voices(episode_id: str) -> Episode:
             voice_bible=project.voice_bible,
             known_cast=known_cast,
             character_aliases=project.character_aliases,
+            character_portraits=project.character_portraits,
         )
         if vision_cast:
             shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -404,6 +411,7 @@ def ocr_existing_shot(episode_id: str, shot_id: str) -> Shot:
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
                 character_aliases=project.character_aliases,
+                character_portraits=project.character_portraits,
             )
             if vision_cast:
                 shot.voice_preset, shot.speaker_name, shot.dialogue = vision_cast
@@ -467,6 +475,7 @@ async def quick_generate_video(
                 voice_bible=project.voice_bible,
                 known_cast=known_cast,
                 character_aliases=project.character_aliases,
+                character_portraits=project.character_portraits,
             )
             if vision_cast:
                 inferred_voice, speaker_name, detected_dialogue = vision_cast
@@ -633,6 +642,78 @@ def delete_custom_voice_anchor(character_name: str) -> SeriesProject:
             old_entry = project.custom_voice_anchors.pop(existing_k)
             old_file = VOICE_ANCHOR_DIR / Path(old_entry.filename).name
             if old_file.exists() and old_file.name.startswith("custom_"):
+                old_file.unlink(missing_ok=True)
+    _save_project(project)
+    return project
+
+
+@app.post("/api/character-portraits/upload")
+async def upload_character_portrait(
+    character_name: str = Form(...),
+    visual_notes: str = Form(default=""),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """
+    Upload a visual reference portrait (.png/.jpg/.jpeg/.webp) for a character in the
+    Series Voice Bible so local Ollama Vision & Gemini Vision visually match faces,
+    hair, age, and outfits across panels.
+    """
+    clean_name = character_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Character name is required.")
+
+    raw_ext = Path(file.filename or "portrait.png").suffix.lower() or ".png"
+    if raw_ext not in (".png", ".jpg", ".jpeg", ".webp"):
+        raise HTTPException(status_code=400, detail="Unsupported image format. Use PNG, JPG, or WEBP.")
+
+    tmp_in = WORK_DIR / f"portrait_in_{uuid.uuid4().hex[:10]}{raw_ext}"
+    await _stream_upload_to_path(file, tmp_in)
+
+    import re as _re
+
+    slug = _re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_") or "character"
+    out_name = f"portrait_{slug}_{uuid.uuid4().hex[:8]}.jpg"
+    out_jpg = CHARACTER_PORTRAIT_DIR / out_name
+    try:
+        with Image.open(tmp_in) as im:
+            im = im.convert("RGB")
+            im.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            im.save(out_jpg, format="JPEG", quality=88)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read uploaded portrait image: {exc}") from exc
+    finally:
+        tmp_in.unlink(missing_ok=True)
+
+    project = _load_project()
+    existing_notes = visual_notes.strip()
+    for existing_k in list(project.character_portraits.keys()):
+        if existing_k.strip().lower() == clean_name.lower():
+            old_entry = project.character_portraits.pop(existing_k)
+            if not existing_notes and old_entry.visual_notes:
+                existing_notes = old_entry.visual_notes
+            old_file = CHARACTER_PORTRAIT_DIR / Path(old_entry.filename).name
+            if old_file.exists() and old_file.name.startswith("portrait_"):
+                old_file.unlink(missing_ok=True)
+
+    portrait = CharacterPortrait(
+        filename=out_name,
+        image_url=f"/media/character-portraits/{out_name}",
+        visual_notes=existing_notes,
+    )
+    project.character_portraits[clean_name] = portrait
+    _save_project(project)
+    return {"character_name": clean_name, "portrait": portrait, "project": project}
+
+
+@app.delete("/api/character-portraits/{character_name}", response_model=SeriesProject)
+def delete_character_portrait(character_name: str) -> SeriesProject:
+    project = _load_project()
+    target_lower = character_name.strip().lower()
+    for existing_k in list(project.character_portraits.keys()):
+        if existing_k.strip().lower() == target_lower:
+            old_entry = project.character_portraits.pop(existing_k)
+            old_file = CHARACTER_PORTRAIT_DIR / Path(old_entry.filename).name
+            if old_file.exists() and old_file.name.startswith("portrait_"):
                 old_file.unlink(missing_ok=True)
     _save_project(project)
     return project
@@ -873,6 +954,7 @@ def reslice_existing_shot(episode_id: str, shot_id: str) -> Episode:
             voice_bible=project.voice_bible,
             known_cast=known_cast,
             character_aliases=project.character_aliases,
+            character_portraits=project.character_portraits,
         )
         if vision_cast:
             inferred_voice, speaker_name, detected_dialogue = vision_cast

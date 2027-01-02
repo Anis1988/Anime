@@ -21,6 +21,7 @@ import { YouTubeModal } from "./components/YouTubeModal";
 import type {
   AnimeStyle,
   AspectRatio,
+  CharacterPortrait,
   CustomVoiceAnchor,
   Episode,
   RenderStatus,
@@ -325,6 +326,7 @@ function rewriteDialogueVoiceTags(
     nextBible: Record<string, VoicePresetId>,
     nextAliases: Record<string, string>,
     nextCustomAnchors: Record<string, CustomVoiceAnchor>,
+    nextCharacterPortraits: Record<string, CharacterPortrait>,
     applyAllEpisodes: boolean
   ) => {
     if (!project) return;
@@ -338,6 +340,7 @@ function rewriteDialogueVoiceTags(
         voice_bible: nextBible,
         character_aliases: nextAliases,
         custom_voice_anchors: nextCustomAnchors,
+        character_portraits: nextCharacterPortraits,
       },
       applyAllEpisodes
     );
@@ -998,6 +1001,7 @@ function rewriteDialogueVoiceTags(
           voiceBible={project.voice_bible ?? {}}
           characterAliases={project.character_aliases ?? {}}
           customVoiceAnchors={project.custom_voice_anchors ?? {}}
+          characterPortraits={project.character_portraits ?? {}}
           voices={voices}
           onSave={handleSaveVoiceBibleModal}
           onProjectUpdated={setProject}

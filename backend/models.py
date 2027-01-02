@@ -126,6 +126,12 @@ class CustomVoiceAnchor(BaseModel):
     duration_sec: float = 0.0
 
 
+class CharacterPortrait(BaseModel):
+    filename: str
+    image_url: str
+    visual_notes: str = ""
+
+
 class SeriesProject(BaseModel):
     id: str = "default-series"
     title: str = "Untitled Manhwa Adaptation"
@@ -133,6 +139,7 @@ class SeriesProject(BaseModel):
     voice_bible: dict[str, VoicePresetId] = Field(default_factory=dict)
     character_aliases: dict[str, str] = Field(default_factory=dict)
     custom_voice_anchors: dict[str, CustomVoiceAnchor] = Field(default_factory=dict)
+    character_portraits: dict[str, CharacterPortrait] = Field(default_factory=dict)
     episodes: list[Episode] = Field(default_factory=list)
 
 

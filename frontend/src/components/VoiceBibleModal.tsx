@@ -1,7 +1,8 @@
 import React, { useRef, useState } from "react";
-import { BookMarked, Mic, Plus, Trash2, Upload, Volume2, X } from "lucide-react";
+import { BookMarked, Image as ImageIcon, Mic, Plus, Trash2, Upload, Volume2, X } from "lucide-react";
 import { api } from "../api";
 import type {
+  CharacterPortrait,
   CustomVoiceAnchor,
   SeriesProject,
   VoiceOption,
@@ -12,11 +13,13 @@ interface VoiceBibleModalProps {
   voiceBible: Record<string, VoicePresetId>;
   characterAliases: Record<string, string>;
   customVoiceAnchors: Record<string, CustomVoiceAnchor>;
+  characterPortraits: Record<string, CharacterPortrait>;
   voices: VoiceOption[];
   onSave: (
     nextBible: Record<string, VoicePresetId>,
     nextAliases: Record<string, string>,
     nextCustomAnchors: Record<string, CustomVoiceAnchor>,
+    nextCharacterPortraits: Record<string, CharacterPortrait>,
     applyAllEpisodes: boolean
   ) => void;
   onProjectUpdated: (proj: SeriesProject) => void;
@@ -48,13 +51,13 @@ function buildInitialRows(
   }));
 }
 
-function findAnchorEntry(
-  anchors: Record<string, CustomVoiceAnchor>,
+function findNamedEntry<T>(
+  record: Record<string, T>,
   name: string
-): [string, CustomVoiceAnchor] | null {
+): [string, T] | null {
   const target = name.trim().toLowerCase();
   if (!target) return null;
-  for (const [k, v] of Object.entries(anchors)) {
+  for (const [k, v] of Object.entries(record)) {
     if (k.trim().toLowerCase() === target) return [k, v];
   }
   return null;
@@ -64,6 +67,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
   voiceBible,
   characterAliases,
   customVoiceAnchors,
+  characterPortraits,
   voices,
   onSave,
   onProjectUpdated,
@@ -75,10 +79,14 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
   const [anchors, setAnchors] = useState<Record<string, CustomVoiceAnchor>>(
     () => ({ ...customVoiceAnchors })
   );
+  const [portraits, setPortraits] = useState<Record<string, CharacterPortrait>>(
+    () => ({ ...characterPortraits })
+  );
   const [newName, setNewName] = useState("");
   const [newVoice, setNewVoice] = useState<VoicePresetId>("protagonist");
   const [newAliases, setNewAliases] = useState("");
   const [uploadingFor, setUploadingFor] = useState<string | null>(null);
+  const [uploadingPortraitFor, setUploadingPortraitFor] = useState<string | null>(null);
   const [playingFor, setPlayingFor] = useState<string | null>(null);
   const [anchorNotice, setAnchorNotice] = useState<string | null>(null);
   const [anchorError, setAnchorError] = useState<string | null>(null);
@@ -100,7 +108,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
     setAnchorError(null);
     setAnchorNotice(null);
     try {
-      const existing = findAnchorEntry(anchors, clean);
+      const existing = findNamedEntry(anchors, clean);
       const refText = existing?.[1].ref_text ?? "";
       const res = await api.uploadVoiceAnchor(clean, file, refText);
       const nextAnchors = { ...(res.project.custom_voice_anchors ?? {}) };
@@ -131,6 +139,66 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
     }
   };
 
+  const handleUploadPortrait = async (characterName: string, file: File) => {
+    const clean = characterName.trim();
+    if (!clean) return;
+    setUploadingPortraitFor(clean);
+    setAnchorError(null);
+    setAnchorNotice(null);
+    try {
+      const existing = findNamedEntry(portraits, clean);
+      const notes = existing?.[1].visual_notes ?? "";
+      const res = await api.uploadCharacterPortrait(clean, file, notes);
+      setPortraits({ ...(res.project.character_portraits ?? {}) });
+      onProjectUpdated(res.project);
+      setAnchorNotice(
+        `Saved reference portrait for ${clean} — AI Vision will visually match this face across panels.`
+      );
+    } catch (err) {
+      setAnchorError(err instanceof Error ? err.message : "Could not upload character portrait.");
+    } finally {
+      setUploadingPortraitFor(null);
+    }
+  };
+
+  const handleDeletePortrait = async (characterName: string) => {
+    const clean = characterName.trim();
+    if (!clean) return;
+    setAnchorError(null);
+    setAnchorNotice(null);
+    try {
+      const updated = await api.deleteCharacterPortrait(clean);
+      setPortraits({ ...(updated.character_portraits ?? {}) });
+      onProjectUpdated(updated);
+      setAnchorNotice(`Removed reference portrait for ${clean}.`);
+    } catch (err) {
+      setAnchorError(err instanceof Error ? err.message : "Could not remove reference portrait.");
+    }
+  };
+
+  const handleUpdateVisualNotes = (characterName: string, notes: string) => {
+    const clean = characterName.trim();
+    if (!clean) return;
+    const found = findNamedEntry(portraits, clean);
+    if (found) {
+      const [key, entry] = found;
+      if (!entry.filename && !notes.trim()) {
+        const next = { ...portraits };
+        delete next[key];
+        setPortraits(next);
+        return;
+      }
+      setPortraits({ ...portraits, [key]: { ...entry, visual_notes: notes } });
+      return;
+    }
+    if (notes.trim()) {
+      setPortraits({
+        ...portraits,
+        [clean]: { filename: "", image_url: "", visual_notes: notes },
+      });
+    }
+  };
+
   const handlePlayClip = (characterName: string, url: string) => {
     if (audioRef.current) {
       audioRef.current.pause();
@@ -149,7 +217,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
   };
 
   const handleUpdateRefText = (characterName: string, refText: string) => {
-    const found = findAnchorEntry(anchors, characterName);
+    const found = findNamedEntry(anchors, characterName);
     if (!found) return;
     const [key, entry] = found;
     setAnchors({
@@ -173,7 +241,7 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
         nextAliases[alias] = cleanName;
       }
     }
-    onSave(nextBible, nextAliases, anchors, applyAll);
+    onSave(nextBible, nextAliases, anchors, portraits, applyAll);
     onClose();
   };
 
@@ -272,9 +340,13 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
           ) : (
             <div className="space-y-2.5">
               {rows.map((row, idx) => {
-                const anchorMatch = findAnchorEntry(anchors, row.name);
+                const anchorMatch = findNamedEntry(anchors, row.name);
                 const anchor = anchorMatch?.[1] ?? null;
+                const portraitMatch = findNamedEntry(portraits, row.name);
+                const portrait = portraitMatch?.[1] ?? null;
+                const hasPortraitImage = Boolean(portrait?.image_url);
                 const isUploading = uploadingFor === row.name;
+                const isUploadingPortrait = uploadingPortraitFor === row.name;
                 const isPlaying = playingFor === row.name;
 
                 return (
@@ -400,6 +472,79 @@ export const VoiceBibleModal: React.FC<VoiceBibleModalProps> = ({
                           className="w-full rounded border border-studio-border/60 bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
                         />
                       )}
+                    </div>
+
+                    <div className="space-y-1.5 rounded-md border border-studio-border/50 bg-studio-surface/40 px-2.5 py-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[11px]">
+                          {hasPortraitImage ? (
+                            <img
+                              src={portrait!.image_url}
+                              alt={row.name}
+                              className="h-9 w-9 shrink-0 rounded-md border border-studio-cobalt/50 object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-dashed border-studio-border bg-studio-canvas text-studio-muted">
+                              <ImageIcon className="h-4 w-4" />
+                            </div>
+                          )}
+                          <div>
+                            <div
+                              className={`font-medium ${
+                                hasPortraitImage ? "text-studio-cobalt" : "text-studio-muted"
+                              }`}
+                            >
+                              {hasPortraitImage
+                                ? "Visual Reference Portrait Active"
+                                : "Visual Reference Portrait (for AI Vision)"}
+                            </div>
+                            <div className="text-[10px] text-studio-muted/80">
+                              Upload a face crop so Vision never swaps look-alike or same-surname characters.
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <label className="flex cursor-pointer items-center gap-1 rounded border bg-studio-elevated px-2 py-0.5 text-[11px] text-studio-ink hover:bg-studio-border">
+                            <Upload className="h-3 w-3 text-studio-cobalt" />
+                            {isUploadingPortrait
+                              ? "Uploading..."
+                              : hasPortraitImage
+                                ? "Replace"
+                                : "Upload Portrait"}
+                            <input
+                              type="file"
+                              accept=".png,.jpg,.jpeg,.webp,image/*"
+                              className="hidden"
+                              disabled={isUploadingPortrait}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleUploadPortrait(row.name, file);
+                                e.target.value = "";
+                              }}
+                            />
+                          </label>
+
+                          {hasPortraitImage && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeletePortrait(row.name)}
+                              className="rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 text-[11px] text-red-300 hover:bg-red-500/20"
+                              title="Remove reference portrait"
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        placeholder="Optional visual cue (e.g. silver-haired elderly chairman in black tuxedo)..."
+                        value={portrait?.visual_notes ?? ""}
+                        onChange={(e) => handleUpdateVisualNotes(row.name, e.target.value)}
+                        className="w-full rounded border border-studio-border/60 bg-studio-canvas px-2 py-1 text-[11px] text-studio-ink placeholder:text-studio-muted/50"
+                      />
                     </div>
                   </div>
                 );

@@ -12,7 +12,9 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from models import CustomVoiceAnchor, Episode, SeriesProject, Shot, VoicePreviewRequest  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from models import CharacterPortrait, CustomVoiceAnchor, Episode, SeriesProject, Shot, VoicePreviewRequest  # noqa: E402
 from services import cast_director, voice_engine, voice_guardian  # noqa: E402
 
 
@@ -216,7 +218,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 patch.object(
                     voice_engine,
                     "_master_voice_clip",
-                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                    side_effect=lambda raw, out, *_, **__: (out.write_bytes(raw.read_bytes()), out)[1],
                 ),
             ):
                 for preset in ("protagonist", "female_mature", "female"):
@@ -274,7 +276,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 patch.object(
                     voice_engine,
                     "_master_voice_clip",
-                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                    side_effect=lambda raw, out, *_, **__: (out.write_bytes(raw.read_bytes()), out)[1],
                 ),
                 patch.object(
                     voice_engine,
@@ -500,7 +502,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                     patch.object(
                         voice_engine,
                         "_master_voice_clip",
-                        side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                        side_effect=lambda raw, out, *_, **__: (out.write_bytes(raw.read_bytes()), out)[1],
                     ),
                 ):
                     asyncio.run(
@@ -566,7 +568,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 patch.object(
                     voice_engine,
                     "_master_voice_clip",
-                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                    side_effect=lambda raw, out, *_, **__: (out.write_bytes(raw.read_bytes()), out)[1],
                 ),
             ):
                 asyncio.run(
@@ -600,7 +602,7 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                 patch.object(
                     voice_engine,
                     "_master_voice_clip",
-                    side_effect=lambda raw, out, *_: (out.write_bytes(raw.read_bytes()), out)[1],
+                    side_effect=lambda raw, out, *_, **__: (out.write_bytes(raw.read_bytes()), out)[1],
                 ),
             ):
                 asyncio.run(
@@ -614,6 +616,207 @@ class VoiceGuardianEndToEndTests(unittest.TestCase):
                     )
                 )
             self.assertEqual(fallback_calls, [custom_wav])
+
+    def test_emotion_director_tags_preserved_by_guardian_and_stripped_for_subtitles(self) -> None:
+        """Per-line [emotion] tags survive Voice Guardian enforcement but are stripped from subtitles."""
+        self.assertEqual(
+            voice_engine.extract_line_emotion("[whisper] Don't let him hear us."),
+            ("whisper", "Don't let him hear us."),
+        )
+        self.assertEqual(
+            voice_engine.extract_line_emotion("Plain unmarked line."),
+            ("", "Plain unmarked line."),
+        )
+        self.assertEqual(
+            voice_engine.strip_preset_tags_preserve_emotion("[Hana|female_lead] [heartbroken] Seven years..."),
+            "[heartbroken] Seven years...",
+        )
+        self.assertEqual(
+            voice_engine.strip_voice_tags_for_display(
+                "[Hana|female_lead] [whisper] Stay behind me.\n[Julian|protagonist] [angry] Never again!"
+            ),
+            "Stay behind me. Never again!",
+        )
+
+        ep = Episode(
+            id="ep_emotion_lock",
+            number=1,
+            title="Emotion Lock Test",
+            shots=[
+                _make_shot("s1", "Hana", "female", "[female] [heartbroken] You never came back."),
+                _make_shot(
+                    "s2",
+                    "",
+                    "protagonist",
+                    "[Julian|male] [whisper] Do not push me tonight.\n[Chairman Kang|male_deep] [angry] Step away from her!",
+                ),
+            ],
+        )
+        bible = {"Hana": "female_lead", "Julian": "protagonist", "Chairman Kang": "mentor"}
+        report = voice_guardian.audit_and_enforce_episode_voices(
+            ep, voice_bible=bible, use_ai=False, strict=True
+        )
+        self.assertTrue(report.passed, f"Unexpected violations: {report.violations}")
+        self.assertEqual(ep.shots[0].voice_preset, "female_lead")
+        self.assertEqual(ep.shots[0].dialogue, "[heartbroken] You never came back.")
+
+        turns_s2 = voice_engine.parse_dialogue_turns_detailed(
+            ep.shots[1].dialogue, ep.shots[1].voice_preset, ep.shots[1].speaker_name
+        )
+        self.assertEqual(
+            [(p, sp) for p, sp, _ in turns_s2],
+            [("protagonist", "Julian"), ("mentor", "Chairman Kang")],
+        )
+        self.assertEqual(voice_engine.extract_line_emotion(turns_s2[0][2])[0], "whisper")
+        self.assertEqual(voice_engine.extract_line_emotion(turns_s2[1][2])[0], "angry")
+
+    def test_chatterbox_and_multi_speaker_apply_per_line_emotion_and_pauses(self) -> None:
+        """Per-line emotions drive distinct Chatterbox params, mastering emotions, and stitch pauses."""
+        cb_params: list[tuple[str, float, float, float]] = []
+        master_emotions: list[str] = []
+        stitch_pauses: list[list[float]] = []
+
+        def fake_anchor(preset: str, speaker_name: str = "") -> tuple[Path, str]:
+            return Path("/tmp/fake_anchor.wav"), "Reference line."
+
+        def fake_cb(
+            text: str,
+            ref_audio: Path,
+            out_wav: Path,
+            exaggeration: float = 0.55,
+            cfg_weight: float = 0.50,
+            temperature: float = 0.75,
+        ) -> bool:
+            cb_params.append((text, exaggeration, cfg_weight, temperature))
+            out_wav.write_bytes(b"RIFF" + b"\x00" * 5000)
+            return True
+
+        def fake_master(raw: Path, out: Path, preset: str, mood: str = "normal", emotion: str = "") -> Path:
+            master_emotions.append(emotion)
+            out.write_bytes(raw.read_bytes())
+            return out
+
+        def fake_stitch(paths: list[Path], out: Path, pause_sec: float = 0.28, pause_secs: list[float] | None = None) -> Path:
+            stitch_pauses.append(list(pause_secs or []))
+            out.write_bytes(paths[0].read_bytes())
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            with (
+                patch.object(voice_engine, "VOICE_CACHE_DIR", tmp_dir / "cache"),
+                patch.object(voice_engine._CHATTERBOX, "available", return_value=True),
+                patch.object(voice_engine._CHATTERBOX, "synthesize", side_effect=fake_cb),
+                patch.object(voice_engine, "_ensure_voice_anchor", side_effect=fake_anchor),
+                patch.object(voice_engine, "_master_voice_clip", side_effect=fake_master),
+                patch.object(voice_engine, "_stitch_turn_clips", side_effect=fake_stitch),
+            ):
+                script = (
+                    "[Julian|protagonist] [whisper] Stay quiet and follow me.\n"
+                    "[Chairman Kang|mentor] [angry] Enough of this nonsense!"
+                )
+                asyncio.run(
+                    voice_engine.synthesize_speech(
+                        script,
+                        "protagonist",
+                        tmp_dir / "multi_emotion.wav",
+                        voice_engine="chatterbox",
+                    )
+                )
+
+        self.assertEqual(len(cb_params), 2)
+        self.assertEqual(cb_params[0][0], "Stay quiet and follow me.")
+        self.assertEqual(cb_params[1][0], "Enough of this nonsense!")
+        # Angry exaggeration must be higher than whisper exaggeration
+        self.assertGreater(cb_params[1][1], cb_params[0][1])
+        self.assertEqual(master_emotions, ["whisper", "angry"])
+        self.assertEqual(len(stitch_pauses), 1)
+        self.assertEqual(
+            stitch_pauses[0],
+            [
+                voice_engine.get_emotion_pause_sec("whisper"),
+                voice_engine.get_emotion_pause_sec("angry"),
+            ],
+        )
+
+    def test_character_reference_portraits_attached_to_vision_and_deleted_cleanly(self) -> None:
+        """Uploaded Voice Bible portraits are forwarded to Vision auto-cast and deleted cleanly."""
+        import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            portrait_dir = tmp_dir / "portraits"
+            portrait_dir.mkdir(parents=True, exist_ok=True)
+            panel_path = tmp_dir / "panel_01.png"
+            Image.new("RGB", (640, 360), color=(30, 40, 60)).save(panel_path, format="PNG")
+            portrait_path = portrait_dir / "portrait_julian_abc.jpg"
+            Image.new("RGB", (400, 400), color=(20, 20, 25)).save(portrait_path, format="JPEG")
+
+            portraits = {
+                "Julian": CharacterPortrait(
+                    filename=portrait_path.name,
+                    image_url=f"/media/character-portraits/{portrait_path.name}",
+                    visual_notes="black hair, dark coat, young man",
+                )
+            }
+
+            with patch.object(cast_director, "CHARACTER_PORTRAIT_DIR", portrait_dir):
+                extra_imgs, prompt_lines = cast_director._load_character_portrait_refs(portraits)
+                prompt_block = "\n".join(prompt_lines)
+                self.assertEqual(len(extra_imgs), 1)
+                self.assertIn("Image 2", prompt_block)
+                self.assertIn("Julian", prompt_block)
+                self.assertIn("black hair, dark coat, young man", prompt_block)
+
+                seen_extra: list[list[str]] = []
+                seen_prompts: list[str] = []
+
+                def fake_ollama(
+                    prompt: str,
+                    b64_img: str,
+                    filename_hint: str = "",
+                    voice_bible: object = None,
+                    known_cast: object = None,
+                    character_aliases: object = None,
+                    extra_b64_images: list[str] | None = None,
+                ) -> tuple[str, str, str]:
+                    seen_extra.append(list(extra_b64_images or []))
+                    seen_prompts.append(prompt)
+                    line = cast_director._apply_detected_emotion("Stay back!", "angry")
+                    return ("protagonist", "Julian", line)
+
+                with patch.object(cast_director, "_call_ollama_vision_cast", side_effect=fake_ollama):
+                    cast_result = cast_director.auto_cast_panel_with_vision(
+                        panel_path,
+                        voice_bible={"Julian": "protagonist"},
+                        character_portraits=portraits,
+                    )
+                self.assertIsNotNone(cast_result)
+                assert cast_result is not None
+                preset, speaker, dialogue = cast_result
+                self.assertEqual(len(seen_extra), 1)
+                self.assertEqual(len(seen_extra[0]), 1)
+                self.assertIn("Image 2", seen_prompts[0])
+                self.assertEqual(preset, "protagonist")
+                self.assertEqual(speaker, "Julian")
+                self.assertEqual(dialogue, "[angry] Stay back!")
+
+            # Verify DELETE endpoint removes both disk file and project record
+            tmp_projects = tmp_dir / "projects.json"
+            with (
+                patch.object(main, "PROJECTS_FILE", tmp_projects),
+                patch.object(main, "CHARACTER_PORTRAIT_DIR", portrait_dir),
+            ):
+                proj = SeriesProject(
+                    title="Portrait Delete Test",
+                    voice_bible={"Julian": "protagonist"},
+                    character_portraits=portraits,
+                    episodes=[],
+                )
+                main._save_project(proj)
+                res = main.delete_character_portrait("Julian")
+                self.assertFalse(portrait_path.exists())
+                self.assertNotIn("Julian", res.character_portraits)
 
 
 if __name__ == "__main__":

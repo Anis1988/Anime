@@ -13,16 +13,19 @@ from typing import Optional
 
 from PIL import Image
 
-from models import Shot, VoicePresetId
+from models import CharacterPortrait, Shot, VoicePresetId
 from services.voice_engine import (
+    DIRECTOR_EMOTIONS,
     VOICE_MAP,
     _read_env_value,
     infer_character_voice,
     parse_dialogue_turns_detailed,
-    strip_voice_tags_for_display,
+    strip_preset_tags_preserve_emotion,
 )
 
 VALID_PRESETS: set[str] = set(VOICE_MAP.keys())
+CHARACTER_PORTRAIT_DIR = Path(__file__).resolve().parent.parent / "storage" / "character_portraits"
+_AUTO_TAGGABLE_EMOTIONS: set[str] = set(DIRECTOR_EMOTIONS) - {"calm"}
 
 _PREFERRED_VISION_MODELS = (
     "gemma4:26b",
@@ -85,6 +88,81 @@ def discover_ollama_vision_model() -> Optional[str]:
     return None
 
 
+def _apply_detected_emotion(line: str, raw_emotion: str) -> str:
+    """Prefix a strong Vision-detected emotion tag (e.g. [whisper], [angry]) unless already tagged."""
+    cleaned = line.strip()
+    if not cleaned or cleaned.startswith("["):
+        return cleaned
+    emo = raw_emotion.strip().lower()
+    if emo in _AUTO_TAGGABLE_EMOTIONS:
+        return f"[{emo}] {cleaned}"
+    return cleaned
+
+
+def _load_character_portrait_refs(
+    character_portraits: Optional[dict[str, CharacterPortrait | dict]] = None,
+    voice_bible: Optional[dict[str, VoicePresetId]] = None,
+    max_refs: int = 5,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """
+    Encode up to `max_refs` Voice Bible character reference portraits as 384px JPEG base64
+    images so Ollama Vision and Gemini Vision can visually match faces/hair/outfits.
+    Returns ([(mime_type, b64_str), ...], [prompt_description_lines...]).
+    """
+    if not character_portraits:
+        return [], []
+
+    ref_images: list[tuple[str, str]] = []
+    ref_lines: list[str] = []
+    img_idx = 2  # Image 1 is always the panel being cast
+
+    for char_name, entry in character_portraits.items():
+        clean_name = str(char_name).strip()
+        if not clean_name:
+            continue
+        if isinstance(entry, CharacterPortrait):
+            filename = entry.filename.strip()
+            visual_notes = entry.visual_notes.strip()
+        elif isinstance(entry, dict):
+            filename = str(entry.get("filename", "")).strip()
+            visual_notes = str(entry.get("visual_notes", "")).strip()
+        else:
+            continue
+
+        preset_hint = ""
+        if voice_bible:
+            for bk, bv in voice_bible.items():
+                if _norm_name(bk) == _norm_name(clean_name):
+                    preset_hint = f", voice_preset: \"{bv}\""
+                    break
+        notes_suffix = f" — {visual_notes}" if visual_notes else ""
+
+        portrait_path = CHARACTER_PORTRAIT_DIR / Path(filename).name if filename else None
+        if portrait_path and portrait_path.exists() and len(ref_images) < max_refs:
+            try:
+                with Image.open(portrait_path) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((384, 384), Image.Resampling.LANCZOS)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=82)
+                    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                ref_images.append(("image/jpeg", b64))
+                ref_lines.append(
+                    f"- Image {img_idx} is reference portrait for \"{clean_name}\"{preset_hint}{notes_suffix}"
+                )
+                img_idx += 1
+                continue
+            except Exception:
+                pass
+
+        if visual_notes:
+            ref_lines.append(
+                f"- Visual cue for \"{clean_name}\"{preset_hint}: {visual_notes}"
+            )
+
+    return ref_images, ref_lines
+
+
 def _call_ollama_vision_cast(
     prompt_text: str,
     b64_img: str,
@@ -92,6 +170,7 @@ def _call_ollama_vision_cast(
     voice_bible: Optional[dict[str, VoicePresetId]],
     known_cast: Optional[dict[str, VoicePresetId]],
     character_aliases: Optional[dict[str, str]] = None,
+    extra_b64_images: Optional[list[str]] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """Run 100% local Vision casting via Ollama (zero API keys, auto-unloads after 2m)."""
     model_name = discover_ollama_vision_model()
@@ -99,6 +178,7 @@ def _call_ollama_vision_cast(
         return None
 
     host, port = _ollama_host_port()
+    all_images = [b64_img] + list(extra_b64_images or [])
     body_bytes = json.dumps(
         {
             "model": model_name,
@@ -110,7 +190,7 @@ def _call_ollama_vision_cast(
                 {
                     "role": "user",
                     "content": prompt_text,
-                    "images": [b64_img],
+                    "images": all_images,
                 }
             ],
         }
@@ -140,6 +220,7 @@ def _call_ollama_vision_cast(
         line = str(item.get("text", "")).strip()
         if not line:
             continue
+        line = _apply_detected_emotion(line, str(item.get("emotion", "")))
         speaker = str(item.get("speaker_name", "")).strip()
         raw_preset = str(item.get("voice_preset", "male")).strip().lower()
         preset: VoicePresetId = (
@@ -163,14 +244,14 @@ def _call_ollama_vision_cast(
         character_aliases=character_aliases,
     )
 
-_CAST_PROMPT = """You are an expert anime dubbing voice-casting director analyzing a manga/manhwa panel image.
+_CAST_PROMPT = """You are an expert anime dubbing voice-casting director analyzing a manga/manhwa panel image (Image 1).
 
-Look carefully at EVERY speech bubble in the image, trace each bubble's tail to the exact character speaking it, and look at that character's visual appearance (gender, age, human vs. monster/demon).
+Look carefully at EVERY speech bubble in Image 1, trace each bubble's tail to the exact character speaking it, and look at that character's visual appearance (gender, age, hair, outfit, human vs. monster/demon). If character reference portraits (Image 2, Image 3, ...) are attached, visually match each speaking character in Image 1 against those reference portraits so you never swap two characters.
 
 Rules:
 1. IGNORE non-spoken banners (like "CHAPTER 1 — SCENE 1") and rectangular narrator/caption boxes. Read ONLY character speech bubbles in natural reading order (top-to-bottom, left-to-right).
 2. CRITICAL SAME-CHARACTER RULE: If 2 or more speech bubbles point to the SAME character (or are chained/connected bubbles belonging to the same speaker, or only 1 character is visibly speaking in the panel), they MUST use the EXACT SAME `speaker_name` and the EXACT SAME `voice_preset`. NEVER assign two different voices to the same person!
-3. CONSISTENCY & ALIAS RULE: If a Series Character Voice Bible, Known Cast, or Character Aliases list is provided below, ALWAYS reuse the exact canonical `speaker_name` and `voice_preset` for any matching character (e.g. if 'Mr Kang' is an alias of 'Julian', output 'Julian').
+3. CONSISTENCY & ALIAS RULE: If a Series Character Voice Bible, Known Cast, Reference Portraits, or Character Aliases list is provided below, ALWAYS reuse the exact canonical `speaker_name` and `voice_preset` for any matching character (e.g. if 'Mr Kang' is an alias of 'Julian', output 'Julian').
 4. SHARED LAST NAME / AGE DISAMBIGUATION RULE: Two DIFFERENT characters can share the same last name (for example, a young black-haired man 'Julian' / 'Mr. Kang' vs. an elderly white-haired 'Chairman Kang' / 'Grandfather'). ALWAYS judge by VISUAL AGE, HAIR, AND ROLE — NEVER give an elderly man (`mentor`) the same `speaker_name` or `voice_preset` as a young man (`protagonist`), even if they share a surname!
 5. For each spoken bubble, pick the EXACT best voice_preset from this list:
    - "female" (adult woman)
@@ -187,11 +268,12 @@ Rules:
    - "little_girl" (young girl / child female)
    - "little_boy" (young boy / child male)
    - "sidekick" (energetic teenage companion)
-6. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
-7. Return ONLY valid JSON in this exact format:
+6. Optional `emotion`: if the speaker's face or speech bubble clearly shows a strong delivery emotion, set `emotion` to ONE of: "whisper", "angry", "heartbroken", "sarcastic", "excited", "dramatic"; otherwise leave `emotion` as "".
+7. Preserve the exact spoken English dialogue from each bubble cleanly (fix obvious OCR typos if any, keep natural punctuation).
+8. Return ONLY valid JSON in this exact format:
 {
   "turns": [
-    {"voice_preset": "mentor", "speaker_name": "Torin", "text": "Exact spoken line here."}
+    {"voice_preset": "mentor", "speaker_name": "Torin", "emotion": "", "text": "Exact spoken line here."}
   ]
 }
 If there are NO character speech bubbles in the panel, return {"turns": []}.
@@ -346,7 +428,7 @@ def apply_voice_bible_to_shot(
             if sp.strip()
         }
         if len(distinct_named) <= 1:
-            clean_text = strip_voice_tags_for_display(shot.dialogue)
+            clean_text = strip_preset_tags_preserve_emotion(shot.dialogue)
             if clean_text != shot.dialogue:
                 shot.dialogue = clean_text
                 changed = True
@@ -482,11 +564,13 @@ def auto_cast_panel_with_vision(
     voice_bible: Optional[dict[str, VoicePresetId]] = None,
     known_cast: Optional[dict[str, VoicePresetId]] = None,
     character_aliases: Optional[dict[str, str]] = None,
+    character_portraits: Optional[dict[str, CharacterPortrait | dict]] = None,
 ) -> Optional[tuple[VoicePresetId, str, str]]:
     """
     Use local Ollama Vision (or optional Gemini Vision) to inspect a manga panel,
     identify every speaking character's gender/age/archetype from the artwork + bubble
-    tails, honor the Series Voice Bible, Character Aliases & known cast, and return
+    tails (and any Voice Bible reference portraits), honor the Series Voice Bible,
+    Character Aliases & known cast, and return
     (primary_voice_preset, primary_speaker_name, formatted_script).
     """
     if not panel_path.exists():
@@ -507,6 +591,10 @@ def auto_cast_panel_with_vision(
         img_bytes = panel_path.read_bytes()
 
     b64_img = base64.b64encode(img_bytes).decode("ascii")
+    ref_images, ref_prompt_lines = _load_character_portrait_refs(
+        character_portraits,
+        voice_bible=voice_bible,
+    )
 
     extra_notes: list[str] = []
     if voice_bible:
@@ -518,6 +606,11 @@ def auto_cast_panel_with_vision(
         alias_lines = ", ".join(f'"{k}" -> "{v}"' for k, v in character_aliases.items())
         extra_notes.append(
             f"Character Aliases (multiple names for the SAME person; output the canonical right-hand name): {{{alias_lines}}}"
+        )
+    if ref_prompt_lines:
+        extra_notes.append(
+            "Character Visual Reference Portraits (match faces/hair/age in Image 1 against these):\n"
+            + "\n".join(ref_prompt_lines)
         )
     if known_cast:
         cast_lines = ", ".join(f'"{k}": "{v}"' for k, v in known_cast.items())
@@ -538,6 +631,7 @@ def auto_cast_panel_with_vision(
         voice_bible=voice_bible,
         known_cast=known_cast,
         character_aliases=character_aliases,
+        extra_b64_images=[b64 for _, b64 in ref_images],
     )
     if local_cast is not None:
         return local_cast
@@ -547,16 +641,16 @@ def auto_cast_panel_with_vision(
     if not api_key:
         return None
 
+    gemini_parts: list[dict] = [
+        {"text": prompt_text},
+        {"inlineData": {"mimeType": mime_type, "data": b64_img}},
+    ]
+    for ref_mime, ref_b64 in ref_images:
+        gemini_parts.append({"inlineData": {"mimeType": ref_mime, "data": ref_b64}})
+
     payload = json.dumps(
         {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": prompt_text},
-                        {"inlineData": {"mimeType": mime_type, "data": b64_img}},
-                    ]
-                }
-            ],
+            "contents": [{"parts": gemini_parts}],
             "generationConfig": {
                 "temperature": 0.1,
                 "responseMimeType": "application/json",
@@ -598,6 +692,7 @@ def auto_cast_panel_with_vision(
             line = str(item.get("text", "")).strip()
             if not line:
                 continue
+            line = _apply_detected_emotion(line, str(item.get("emotion", "")))
             speaker = str(item.get("speaker_name", "")).strip()
             raw_preset = str(item.get("voice_preset", "male")).strip().lower()
             preset: VoicePresetId = (

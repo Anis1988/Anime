@@ -32,7 +32,7 @@ KOKORO_WORKER = Path(__file__).resolve().parent / "kokoro_worker.py"
 KOKORO_MODEL = BACKEND_ROOT / "storage" / "kokoro_models" / "kokoro-v1.0.onnx"
 KOKORO_VOICES = BACKEND_ROOT / "storage" / "kokoro_models" / "voices-v1.0.bin"
 VOICE_CACHE_DIR = BACKEND_ROOT / "storage" / "voice_cache"
-VOICE_CACHE_VERSION = "v5_custom_anchor_and_chatterbox"
+VOICE_CACHE_VERSION = "v6_emotion_director"
 
 # Studio-grade Kokoro-82M human voices (100% local on Apple Silicon)
 # paired with scene-aware alternate voices + Edge-TTS fallback.
@@ -233,10 +233,54 @@ _MALE_RE = re.compile(
     re.IGNORECASE,
 )
 
+DIRECTOR_EMOTIONS = (
+    "calm",
+    "whisper",
+    "angry",
+    "heartbroken",
+    "sarcastic",
+    "excited",
+    "dramatic",
+)
+
 _EMOTION_TAG_RE = re.compile(
-    r"^\s*\[(excited|angry|shout|battle|whisper|sad|calm|epic|dramatic|monster)\]\s*",
+    r"^\s*\[(excited|angry|shout|battle|whisper|sad|heartbroken|sarcastic|calm|epic|dramatic|monster)\]\s*",
     re.IGNORECASE,
 )
+
+_EMOTION_CANON_MAP: dict[str, str] = {
+    "shout": "angry",
+    "battle": "angry",
+    "sad": "heartbroken",
+    "epic": "dramatic",
+}
+
+_EMOTION_PAUSE_SEC: dict[str, float] = {
+    "heartbroken": 0.42,
+    "dramatic": 0.38,
+    "whisper": 0.32,
+    "monster": 0.30,
+    "sarcastic": 0.26,
+    "calm": 0.24,
+    "angry": 0.12,
+    "excited": 0.12,
+}
+
+
+def extract_line_emotion(text: str) -> tuple[str, str]:
+    """Extract a leading `[emotion]` tag, returning `(canonical_emotion, remaining_text)`."""
+    raw = (text or "").strip()
+    m = _EMOTION_TAG_RE.match(raw)
+    if not m:
+        return "", raw
+    raw_tag = m.group(1).lower()
+    canon = _EMOTION_CANON_MAP.get(raw_tag, raw_tag)
+    return canon, raw[m.end() :].strip()
+
+
+def get_emotion_pause_sec(emotion: str, default_pause: float = 0.18) -> float:
+    """Return natural dramatic beat pause (seconds) following a line with `emotion`."""
+    return _EMOTION_PAUSE_SEC.get((emotion or "").strip().lower(), default_pause)
 _BATTLE_WORDS_RE = re.compile(
     r"\b(look out|watch out|run|impossible|hold on|strike|bind|sever|now|hurry|stop|eclipse fang|dawnbreak|crimson seal|tidal cleave|attack|die|destroy)\b",
     re.IGNORECASE,
@@ -574,15 +618,29 @@ def _ensure_voice_anchor(
         return None
 
 
-def _build_voice_design_instruct(voice_preset: VoicePresetId, mood: SceneMood) -> str:
+def _build_voice_design_instruct(
+    voice_preset: VoicePresetId,
+    mood: SceneMood,
+    emotion: str = "",
+) -> str:
     """Craft a cinematic English anime voice-acting direction for Qwen3-TTS VoiceDesign."""
-    if voice_preset == "monster" or mood == "monster":
+    if voice_preset == "monster" or mood == "monster" or emotion == "monster":
         return (
             "A terrifying, monstrous, ultra-deep guttural demon beast growling slowly with a raspy, "
             "gravelly, inhuman menacing voice from the dark abyss, heavy breathing and dark power."
         )
 
-    mood_dir = {
+    emotion_dir = {
+        "whisper": "speaking in a hushed, intimate, breathy whisper with quiet tension and close-mic softness",
+        "angry": "speaking with fierce anger, sharp intensity, raised voice projection, and raw anime confrontation energy",
+        "heartbroken": "speaking with a fragile, heartbroken, tear-choked voice filled with quiet grief and trembling vulnerability",
+        "sarcastic": "speaking with dry, cool, cutting sarcasm, mocking composure, and subtle biting emphasis",
+        "calm": "speaking in a steady, relaxed, unhurried, deeply composed voice with calm assurance",
+        "excited": "speaking with bright, rapid, breathless excitement and lively anime enthusiasm",
+        "dramatic": "speaking with heavy, commanding theatrical weight, deliberate pacing, and tense standoff gravity",
+    }.get((emotion or "").lower(), "")
+
+    mood_dir = emotion_dir or {
         "battle": "delivering lines with fierce battle-hardened intensity, bold heroic projection, and gritty shonen anime dub power",
         "dramatic": "speaking with low, commanding dramatic weight, steel-nerved composure, and tense anime standoff energy",
         "emotional": "speaking with deep, restrained sincerity, warm resonant tone, and natural human emotion",
@@ -691,16 +749,15 @@ def detect_scene_mood(
 ) -> SceneMood:
     """Automatically infer the scene's dramatic mood from dialogue, voice role, and visuals."""
     raw = dialogue.strip()
-    tag_match = _EMOTION_TAG_RE.match(raw)
-    if tag_match:
-        tag = tag_match.group(1).lower()
-        if tag == "monster":
+    emotion, _ = extract_line_emotion(raw)
+    if emotion:
+        if emotion == "monster":
             return "monster"
-        if tag in ("excited", "angry", "shout", "battle"):
+        if emotion in ("excited", "angry"):
             return "battle"
-        if tag in ("sad", "calm", "whisper"):
+        if emotion in ("heartbroken", "calm", "whisper"):
             return "emotional"
-        if tag in ("epic", "dramatic"):
+        if emotion in ("dramatic", "sarcastic"):
             return "dramatic"
 
     if voice_preset == "monster":
@@ -728,16 +785,19 @@ def normalize_dialogue_for_speech(text: str) -> tuple[str, float]:
         return "", 0.0
 
     speed_delta = 0.0
-    tag_match = _EMOTION_TAG_RE.match(raw)
-    if tag_match:
-        tag = tag_match.group(1).lower()
-        raw = raw[tag_match.end() :].strip()
-        if tag in ("excited", "angry", "shout", "battle"):
-            speed_delta = 0.07
-        elif tag in ("whisper", "sad", "calm"):
-            speed_delta = -0.07
-        elif tag in ("epic", "dramatic", "monster"):
-            speed_delta = -0.09
+    emotion, stripped = extract_line_emotion(raw)
+    if emotion:
+        raw = stripped
+        speed_delta = {
+            "excited": 0.08,
+            "angry": 0.08,
+            "whisper": -0.09,
+            "heartbroken": -0.09,
+            "calm": -0.05,
+            "sarcastic": -0.04,
+            "dramatic": -0.08,
+            "monster": -0.09,
+        }.get(emotion, 0.0)
 
     raw = strip_scene_headers_from_text(raw)
     if not raw:
@@ -800,15 +860,37 @@ def _export_cached_audio(cache_wav: Path, output_path: Path) -> Path:
     return output_path
 
 
+def _emotion_post_filters(emotion: str) -> str:
+    """Subtle per-line acoustic shaping for explicit director emotion tags."""
+    e = (emotion or "").lower()
+    if e == "whisper":
+        return "highpass=f=145,equalizer=f=4500:t=q:w=1.3:g=2.2,atempo=0.94,volume=0.72"
+    if e == "heartbroken":
+        return "equalizer=f=220:t=q:w=1.2:g=1.6,atempo=0.94,volume=0.92"
+    if e == "sarcastic":
+        return "equalizer=f=2800:t=q:w=1.4:g=1.6,atempo=0.96"
+    if e == "angry":
+        return "equalizer=f=3000:t=q:w=1.3:g=2.0,atempo=1.04,volume=1.06"
+    if e == "excited":
+        return "equalizer=f=3400:t=q:w=1.4:g=1.8,atempo=1.05,volume=1.04"
+    if e == "calm":
+        return "atempo=0.96,volume=0.95"
+    if e == "dramatic":
+        return "equalizer=f=150:t=q:w=1.2:g=1.4,atempo=0.95"
+    return ""
+
+
 def _master_voice_clip(
     raw_audio: Path,
     mastered_out: Path,
     voice_preset: VoicePresetId,
     mood: SceneMood,
+    emotion: str = "",
 ) -> Path:
     """
     Apply studio-clean anime-dub vocal mastering via FFmpeg:
     - Trims leading/trailing dead air & adds 15ms de-click fade-in for crisp anime dub pacing.
+    - Applies subtle per-line emotion delivery shaping (`whisper`, `angry`, `heartbroken`, etc.).
     - Keeps human voices studio-dry (no artificial metallic echo) with gentle EQ, de-essing,
       and smooth dynamics.
     - Applies dual-layer demonic pitch + cavern reverb FX strictly on `monster` (and subtle
@@ -828,9 +910,11 @@ def _master_voice_clip(
         "afade=t=in:st=0:d=0.015,"
         "apad=pad_dur=0.04"
     )
+    emo_fx = _emotion_post_filters(emotion)
+    emo_suffix = f",{emo_fx}" if emo_fx else ""
     enc = _audio_encode_args(mastered_out)
 
-    if voice_preset == "monster" or mood == "monster":
+    if voice_preset == "monster" or mood == "monster" or emotion == "monster":
         # Dual-layer cinematic anime monster / demon voice FX
         fc = (
             f"[0:a]aresample=48000,{trim_and_declick},asplit=2[m1][m2];"
@@ -853,7 +937,8 @@ def _master_voice_clip(
             "equalizer=f=2800:t=q:w=1.4:g=1.8,"
             "equalizer=f=7200:t=q:w=1.5:g=-1.6,"
             "aecho=0.92:0.88:28:0.08,"
-            "acompressor=threshold=-20dB:ratio=2.2:attack=14:release=130:makeup=1.8,"
+            "acompressor=threshold=-20dB:ratio=2.2:attack=14:release=130:makeup=1.8"
+            f"{emo_suffix},"
             "alimiter=limit=0.95"
         )
         cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
@@ -868,7 +953,8 @@ def _master_voice_clip(
             "equalizer=f=280:t=q:w=1.2:g=0.8,"
             f"equalizer=f=2900:t=q:w=1.3:g={presence_gain:.1f},"
             "equalizer=f=7200:t=q:w=1.5:g=-1.6,"
-            "acompressor=threshold=-20dB:ratio=2.1:attack=14:release=130:makeup=1.8,"
+            "acompressor=threshold=-20dB:ratio=2.1:attack=14:release=130:makeup=1.8"
+            f"{emo_suffix},"
             "alimiter=limit=0.95"
         )
         cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
@@ -882,7 +968,8 @@ def _master_voice_clip(
             f"equalizer=f=240:t=q:w=1.2:g={warmth_gain:.1f},"
             f"equalizer=f=3100:t=q:w=1.4:g={presence_gain:.1f},"
             "equalizer=f=7400:t=q:w=1.5:g=-1.6,"
-            "acompressor=threshold=-20dB:ratio=2.0:attack=15:release=135:makeup=1.6,"
+            "acompressor=threshold=-20dB:ratio=2.0:attack=15:release=135:makeup=1.6"
+            f"{emo_suffix},"
             "alimiter=limit=0.95"
         )
         cmd = ["ffmpeg", "-y", "-i", str(raw_audio), "-af", af, *enc, str(mastered_out)]
@@ -1235,6 +1322,21 @@ def parse_dialogue_turns(
     return [(p, body) for p, _, body in parse_dialogue_turns_detailed(text, default_preset)]
 
 
+def strip_preset_tags_preserve_emotion(text: str) -> str:
+    """Strip `[Speaker|preset]` and `[preset]` tags while preserving `[emotion]` director tags."""
+    out_lines: list[str] = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m = _PRESET_TURN_RE.match(ln)
+        if m:
+            ln = m.group("body").strip()
+        if ln:
+            out_lines.append(ln)
+    return " ".join(out_lines)
+
+
 def strip_voice_tags_for_display(text: str) -> str:
     """Strip inline `[Speaker|preset]`, `[preset]`, and `[emotion]` tags cleanly for subtitles."""
     out_lines: list[str] = []
@@ -1251,8 +1353,13 @@ def strip_voice_tags_for_display(text: str) -> str:
     return " ".join(out_lines)
 
 
-def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: float = 0.18) -> Optional[Path]:
-    """Concatenate multi-character voice turns with a crisp natural breath pause between speakers."""
+def _stitch_turn_clips(
+    turn_paths: list[Path],
+    output_path: Path,
+    pause_sec: float = 0.18,
+    pause_secs: Optional[list[float]] = None,
+) -> Optional[Path]:
+    """Concatenate multi-character voice turns with emotion-aware dramatic breath pauses."""
     if not turn_paths:
         return None
     if len(turn_paths) == 1:
@@ -1269,7 +1376,12 @@ def _stitch_turn_clips(turn_paths: list[Path], output_path: Path, pause_sec: flo
     concat_inputs: list[str] = []
     for idx in range(len(turn_paths)):
         if idx < len(turn_paths) - 1:
-            filter_parts.append(f"[{idx}:a]apad=pad_dur={pause_sec:.2f}[t{idx}]")
+            p_dur = (
+                pause_secs[idx]
+                if (pause_secs is not None and idx < len(pause_secs))
+                else pause_sec
+            )
+            filter_parts.append(f"[{idx}:a]apad=pad_dur={max(0.05, p_dur):.2f}[t{idx}]")
             concat_inputs.append(f"[t{idx}]")
         else:
             concat_inputs.append(f"[{idx}:a]")
@@ -1327,11 +1439,13 @@ async def synthesize_speech(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     turn_files: list[Path] = []
+    turn_pauses: list[float] = []
     try:
         for idx, (turn_preset, turn_speaker, turn_text) in enumerate(turns):
             # Keep per-turn intermediates lossless WAV so stitching has zero generation loss
             turn_out = output_path.with_name(f"{output_path.stem}_turn{idx:02d}.wav")
             resolved_speaker = turn_speaker or (speaker_name if turn_preset == voice_preset else "")
+            turn_emotion, _ = extract_line_emotion(turn_text)
             res = await _synthesize_single_turn(
                 turn_text,
                 turn_preset,
@@ -1345,7 +1459,8 @@ async def synthesize_speech(
             )
             if res and res.exists():
                 turn_files.append(res)
-        return _stitch_turn_clips(turn_files, output_path)
+                turn_pauses.append(get_emotion_pause_sec(turn_emotion))
+        return _stitch_turn_clips(turn_files, output_path, pause_secs=turn_pauses)
     finally:
         for tf in turn_files:
             if tf != output_path:
@@ -1363,6 +1478,7 @@ async def _synthesize_single_turn(
     custom_voice_anchors: Optional[dict[str, Any]] = None,
     character_aliases: Optional[dict[str, str]] = None,
 ) -> Optional[Path]:
+    emotion, _ = extract_line_emotion(text)
     spoken_text, tag_speed_delta = normalize_dialogue_for_speech(text)
     if not spoken_text:
         return None
@@ -1388,7 +1504,7 @@ async def _synthesize_single_turn(
     else:
         lock_tag = "std"
     cache_key = hashlib.sha256(
-        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{anchor_salt}|{mood}|{spoken_text}".encode("utf-8")
+        f"{VOICE_CACHE_VERSION}|{lock_tag}|{voice_engine}|{voice_preset}|{anchor_salt}|{mood}|{emotion}|{spoken_text}".encode("utf-8")
     ).hexdigest()[:24]
     cache_wav = VOICE_CACHE_DIR / f"{cache_key}.wav"
     if cache_wav.exists() and cache_wav.stat().st_size > 4096:
@@ -1396,7 +1512,7 @@ async def _synthesize_single_turn(
 
     def _finalize_cached(raw_file: Path) -> Optional[Path]:
         tmp_wav = cache_wav.with_suffix(".tmp.wav")
-        _master_voice_clip(raw_file, tmp_wav, voice_preset, mood)
+        _master_voice_clip(raw_file, tmp_wav, voice_preset, mood, emotion=emotion)
         raw_file.unlink(missing_ok=True)
         if tmp_wav.exists() and tmp_wav.stat().st_size > 4096:
             tmp_wav.replace(cache_wav)
@@ -1459,15 +1575,31 @@ async def _synthesize_single_turn(
             preset_anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
             if preset_anchor is not None:
                 ref_wav_for_cb = preset_anchor[0]
-        exag_map = {"battle": 0.74, "monster": 0.78, "dramatic": 0.62, "emotional": 0.58, "normal": 0.48}
+        emotion_cb_params: dict[str, tuple[float, float, float]] = {
+            "angry": (0.84, 0.42, 0.82),
+            "excited": (0.78, 0.45, 0.80),
+            "heartbroken": (0.68, 0.38, 0.72),
+            "dramatic": (0.64, 0.46, 0.74),
+            "sarcastic": (0.56, 0.50, 0.75),
+            "calm": (0.36, 0.58, 0.66),
+            "whisper": (0.34, 0.62, 0.64),
+            "monster": (0.82, 0.42, 0.80),
+        }
+        if emotion in emotion_cb_params:
+            cb_exag, cb_cfg, cb_temp = emotion_cb_params[emotion]
+        else:
+            exag_map = {"battle": 0.74, "monster": 0.78, "dramatic": 0.62, "emotional": 0.58, "normal": 0.48}
+            cb_exag = exag_map.get(mood, 0.48)
+            cb_cfg = 0.50
+            cb_temp = 0.78 if mood in ("battle", "monster") else 0.72
         ok = await asyncio.to_thread(
             _CHATTERBOX.synthesize,
             spoken_text,
             ref_wav_for_cb,
             cb_wav,
-            exag_map.get(mood, 0.48),
-            0.50,
-            0.78 if mood in ("battle", "monster") else 0.72,
+            cb_exag,
+            cb_cfg,
+            cb_temp,
         )
         if ok:
             done = _finalize_cached(cb_wav)
@@ -1484,13 +1616,22 @@ async def _synthesize_single_turn(
             anchor = await asyncio.to_thread(_ensure_voice_anchor, voice_preset, speaker_name)
             ref_wav, ref_text = anchor if anchor is not None else (None, "")
         if ref_wav is not None and ref_text:
+            qwen_temp = {
+                "angry": 0.72,
+                "excited": 0.72,
+                "heartbroken": 0.64,
+                "whisper": 0.56,
+                "calm": 0.58,
+                "sarcastic": 0.66,
+                "dramatic": 0.66,
+            }.get(emotion, 0.68 if mood in ("battle", "monster") else 0.62)
             ok = await asyncio.to_thread(
                 _QWEN3_BASE.clone,
                 spoken_text,
                 ref_wav,
                 ref_text,
                 qwen_wav,
-                0.68 if mood in ("battle", "monster") else 0.62,
+                qwen_temp,
             )
             if ok:
                 done = _finalize_cached(qwen_wav)
@@ -1500,7 +1641,7 @@ async def _synthesize_single_turn(
 
     # 1b. Secondary Qwen3: Local Qwen3-TTS 1.7B VoiceDesign on Apple Silicon Metal GPU
     if _QWEN3.available():
-        instruct = _build_voice_design_instruct(voice_preset, mood)
+        instruct = _build_voice_design_instruct(voice_preset, mood, emotion=emotion)
         ok = await asyncio.to_thread(
             _QWEN3.synthesize,
             spoken_text,

@@ -16,6 +16,7 @@ import type {
   BgmMood,
   CameraMove,
   Episode,
+  LineEmotion,
   SfxCue,
   SfxOption,
   Shot,
@@ -47,11 +48,52 @@ interface ShotInspectorProps {
 interface DialogueTurn {
   speaker: string;
   preset: VoicePresetId;
+  emotion: LineEmotion;
   text: string;
 }
 
 const PRESET_LINE_RE =
   /^\s*\[(?:([^\]|]+)\|)?(female_lead|female_mature|female_soft|female|male_deep|male_calm|male|protagonist|mentor|rival|monster|little_girl|little_boy|sidekick|narrator)\]\s*(.*)$/i;
+
+const LEADING_EMOTION_RE =
+  /^\s*\[(calm|whisper|whispering|whispers|whispered|angry|shout|shouting|shouts|scream|screaming|furious|enraged|heartbroken|sad|crying|sobbing|tears|sarcastic|mocking|excited|happy|dramatic|tense|intense|soft|gentle)\]\s*(.*)$/is;
+
+const EMOTION_OPTIONS: { value: LineEmotion; label: string }[] = [
+  { value: "", label: "Tone: Auto" },
+  { value: "calm", label: "Calm" },
+  { value: "whisper", label: "Whisper" },
+  { value: "angry", label: "Angry" },
+  { value: "heartbroken", label: "Heartbroken" },
+  { value: "sarcastic", label: "Sarcastic" },
+  { value: "excited", label: "Excited" },
+  { value: "dramatic", label: "Dramatic" },
+];
+
+function normalizeEmotionTag(raw: string): LineEmotion {
+  const low = raw.trim().toLowerCase();
+  if (low === "calm" || low === "soft" || low === "gentle") return "calm";
+  if (low.startsWith("whisper")) return "whisper";
+  if (["angry", "shout", "shouting", "shouts", "scream", "screaming", "furious", "enraged"].includes(low)) {
+    return "angry";
+  }
+  if (["heartbroken", "sad", "crying", "sobbing", "tears"].includes(low)) return "heartbroken";
+  if (low === "sarcastic" || low === "mocking") return "sarcastic";
+  if (low === "excited" || low === "happy") return "excited";
+  if (low === "dramatic" || low === "tense" || low === "intense") return "dramatic";
+  return "";
+}
+
+function splitEmotionPrefix(rawText: string): { emotion: LineEmotion; text: string } {
+  const m = rawText.match(LEADING_EMOTION_RE);
+  if (!m) return { emotion: "", text: rawText };
+  return { emotion: normalizeEmotionTag(m[1]), text: m[2] };
+}
+
+function withEmotionPrefix(emotion: LineEmotion, text: string): string {
+  const clean = text;
+  if (!emotion) return clean;
+  return clean.trim() ? `[${emotion}] ${clean}` : `[${emotion}]`;
+}
 
 function parseTurns(
   dialogue: string,
@@ -60,22 +102,26 @@ function parseTurns(
 ): DialogueTurn[] {
   const rawLines = dialogue.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (rawLines.length === 0) {
-    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, text: "" }];
+    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, emotion: "", text: "" }];
   }
   const hasAnyTag = rawLines.some((l) => PRESET_LINE_RE.test(l));
   if (!hasAnyTag) {
-    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, text: dialogue }];
+    const { emotion, text } = splitEmotionPrefix(dialogue);
+    return [{ speaker: fallbackSpeaker, preset: fallbackPreset, emotion, text }];
   }
   return rawLines.map((ln) => {
     const m = ln.match(PRESET_LINE_RE);
     if (m) {
+      const { emotion, text } = splitEmotionPrefix(m[3]);
       return {
         speaker: (m[1] ?? "").trim(),
         preset: m[2].toLowerCase() as VoicePresetId,
-        text: m[3],
+        emotion,
+        text,
       };
     }
-    return { speaker: fallbackSpeaker, preset: fallbackPreset, text: ln.trim() };
+    const { emotion, text } = splitEmotionPrefix(ln.trim());
+    return { speaker: fallbackSpeaker, preset: fallbackPreset, emotion, text };
   });
 }
 
@@ -84,19 +130,26 @@ function serializeTurns(turns: DialogueTurn[]): {
   primaryPreset: VoicePresetId;
   primarySpeaker: string;
 } {
-  const cleaned = turns.filter((t) => t.text.trim().length > 0 || turns.length === 1);
+  const cleaned = turns.filter(
+    (t) => t.text.trim().length > 0 || t.emotion !== "" || turns.length === 1
+  );
   if (cleaned.length === 0) {
     return { dialogue: "", primaryPreset: "male", primarySpeaker: "" };
   }
   const primaryPreset = cleaned[0].preset;
   const primarySpeaker = cleaned[0].speaker.trim();
   if (cleaned.length === 1) {
-    return { dialogue: cleaned[0].text, primaryPreset, primarySpeaker };
+    return {
+      dialogue: withEmotionPrefix(cleaned[0].emotion, cleaned[0].text),
+      primaryPreset,
+      primarySpeaker,
+    };
   }
   const dialogue = cleaned
     .map((t) => {
       const sp = t.speaker.trim();
-      return sp ? `[${sp}|${t.preset}] ${t.text}` : `[${t.preset}] ${t.text}`;
+      const body = withEmotionPrefix(t.emotion, t.text);
+      return sp ? `[${sp}|${t.preset}] ${body}` : `[${t.preset}] ${body}`;
     })
     .join("\n");
   return { dialogue, primaryPreset, primarySpeaker };
@@ -226,6 +279,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
   const handleMergeIntoOneVoice = () => {
     const primaryPreset = turns[0]?.preset ?? shot.voice_preset;
     const primarySpeaker = turns[0]?.speaker.trim() || shot.speaker_name;
+    const primaryEmotion = turns[0]?.emotion ?? "";
     const mergedText = turns
       .map((t) => t.text.trim())
       .filter(Boolean)
@@ -234,7 +288,7 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
       ...shot,
       speaker_name: primarySpeaker,
       voice_preset: primaryPreset,
-      dialogue: mergedText,
+      dialogue: withEmotionPrefix(primaryEmotion, mergedText),
     });
     setSyncNotice("Merged into 1 voice");
     window.setTimeout(() => setSyncNotice(null), 3000);
@@ -269,12 +323,14 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
     text: string,
     preset: VoicePresetId,
     key: string,
-    speakerName = ""
+    speakerName = "",
+    emotion: LineEmotion = ""
   ) => {
-    const spoken =
+    const rawSpoken =
       text.trim() ||
       SAMPLE_LINES[preset] ||
       "Every seal on this door was broken from the inside.";
+    const spoken = emotion ? `[${emotion}] ${rawSpoken}` : rawSpoken;
     setPreviewKey(key);
     try {
       const blob = await api.previewVoice(
@@ -468,16 +524,42 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
                         turn.text,
                         turn.preset,
                         `turn-${idx}`,
-                        turn.speaker.trim() || (turns.length === 1 ? shot.speaker_name : "")
+                        turn.speaker.trim() || (turns.length === 1 ? shot.speaker_name : ""),
+                        turn.emotion
                       )
                     }
-                    title="Hear this character's voice"
+                    title="Hear this character's voice with selected delivery emotion"
                     className="rounded border bg-studio-surface p-1 text-studio-cobalt hover:bg-studio-elevated disabled:opacity-40"
                   >
                     <Volume2
                       className={`h-3.5 w-3.5 ${previewKey === `turn-${idx}` ? "animate-pulse" : ""}`}
                     />
                   </button>
+                </div>
+
+                <div className="mb-1.5 flex items-center gap-1.5">
+                  <span className="text-[10px] font-medium text-studio-muted">Delivery</span>
+                  <select
+                    value={turn.emotion}
+                    onChange={(e) => {
+                      const next = turns.map((t, i) =>
+                        i === idx ? { ...t, emotion: e.target.value as LineEmotion } : t
+                      );
+                      applyTurns(next);
+                    }}
+                    title="Per-line emotion & pacing director (affects TTS expression, EQ/tempo, and dramatic pauses)"
+                    className={`min-w-0 flex-1 rounded border px-1.5 py-0.5 text-[11px] font-medium ${
+                      turn.emotion
+                        ? "border-amber-500/50 bg-amber-500/10 text-amber-200"
+                        : "bg-studio-surface text-studio-muted"
+                    }`}
+                  >
+                    {EMOTION_OPTIONS.map((opt) => (
+                      <option key={opt.value || "auto"} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <textarea
@@ -499,7 +581,10 @@ export const ShotInspector: React.FC<ShotInspectorProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  applyTurns([...turns, { speaker: "", preset: "female_lead", text: "" }])
+                  applyTurns([
+                    ...turns,
+                    { speaker: "", preset: "female_lead", emotion: "", text: "" },
+                  ])
                 }
                 className="flex flex-1 items-center justify-center gap-1 rounded-md border border-dashed border-studio-border py-1 text-[11px] text-studio-muted hover:border-studio-cobalt hover:text-studio-ink"
               >
